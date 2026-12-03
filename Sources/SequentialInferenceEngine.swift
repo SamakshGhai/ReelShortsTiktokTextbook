@@ -1,48 +1,47 @@
 import Foundation
-import MLXVLM
-import MLXLMCommon
+import UIKit
+import Vision
+import NaturalLanguage
 
 actor SequentialInferenceEngine {
-    private var modelContainer: ModelContainer?
-    private let modelId = "mlx-community/SmolVLM2-2.2B-Instruct-mlx"
+    func analyze(
+        media: ExtractedReelMedia,
+        sourceURL: URL,
+        destination: DestinationTarget,
+        forcedCreator: String? = nil
+    ) async -> AnalyzedReelNote {
+        let onScreenText = extractOnScreenText(from: media.keyframes)
 
-    func analyze(media: ExtractedReelMedia, sourceURL: URL, destination: DestinationTarget, forcedCreator: String? = nil) async -> AnalyzedReelNote {
         let combinedContext = """
         Caption: \(media.caption)
-        Spoken Transcript: \(media.transcript.isEmpty ? "None detected" : media.transcript)
+        Spoken Transcript: \(media.transcript.isEmpty ? "None" : media.transcript)
+        On-Screen Text: \(onScreenText.isEmpty ? "None" : onScreenText)
         """
 
         let chapter = TextbookRouter.classifyChapter(from: combinedContext)
         let creator = forcedCreator ?? media.creatorHandle
 
-        var generatedSummary = media.caption
+        let sourceNarrative = [media.transcript, onScreenText, media.caption]
+            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? media.caption
+        let summary = extractTopSentences(from: sourceNarrative, maxSentences: 2)
+
         var takeaways: [String] = []
-
-        if let container = try? await loadModelIfNeeded() {
-            let prompt = """
-            Turn this Instagram Reel into a concise technical textbook note.
-            Provide:
-            1) A 2-sentence core takeaway.
-            2) 3 bulleted actionable insights or tools mentioned.
-            Context:
-            \(combinedContext)
-            """
-            let session = ChatSession(container)
-            if let response = try? await session.respond(to: prompt) {
-                let lines = response.split(separator: "\n").map { String($0).trimmingCharacters(in: .whitespaces) }
-                generatedSummary = lines.first ?? media.caption
-                takeaways = lines.dropFirst().filter { !$0.isEmpty }.prefix(4).map { $0 }
-            }
+        if !onScreenText.isEmpty {
+            takeaways.append("**On-Screen Visuals:** \(onScreenText.prefix(280))")
         }
-
+        if !media.transcript.isEmpty {
+            takeaways.append("**Spoken Audio:** \(media.transcript.prefix(280))")
+        }
+        if !media.caption.isEmpty && media.caption != "Saved Instagram Reel" {
+            takeaways.append("**Caption Context:** \(media.caption.prefix(240))")
+        }
         if takeaways.isEmpty {
-            takeaways = [
-                "Source Caption: \(media.caption)",
-                media.transcript.isEmpty ? "Visual-only Reel (no spoken dialogue transcribed)." : "Transcript: \(media.transcript.prefix(240))..."
-            ]
+            takeaways.append("Saved Reel reference (no spoken audio or on-screen text detected).")
         }
 
-        let cleanTitle = String(media.caption.prefix(64))
+        let rawTitle = onScreenText.components(separatedBy: .newlines).first(where: { $0.count > 6 })
+            ?? media.caption
+        let cleanTitle = String(rawTitle.prefix(64))
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -50,7 +49,7 @@ actor SequentialInferenceEngine {
             title: cleanTitle.isEmpty ? "Reel Insight" : cleanTitle,
             chapterFolder: chapter,
             creatorHandle: creator,
-            summary: generatedSummary,
+            summary: summary.isEmpty ? media.caption : summary,
             keyTakeaways: takeaways,
             transcriptExcerpt: media.transcript,
             sourceURL: sourceURL,
@@ -59,16 +58,47 @@ actor SequentialInferenceEngine {
     }
 
     func unloadModel() {
-        modelContainer = nil
+        // Vision and NaturalLanguage release resources automatically after each Reel.
     }
 
-    private func loadModelIfNeeded() async throws -> ModelContainer {
-        if let existing = modelContainer {
-            return existing
+    private func extractOnScreenText(from images: [UIImage]) -> String {
+        var seenLines = Set<String>()
+        var orderedLines: [String] = []
+
+        for image in images {
+            guard let cgImage = image.cgImage else { continue }
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.usesLanguageCorrection = true
+
+            let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+            try? handler.perform([request])
+
+            let observations = request.results ?? []
+            for obs in observations {
+                guard let line = obs.topCandidates(1).first?.string
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                      line.count > 2,
+                      !seenLines.contains(line) else { continue }
+                seenLines.insert(line)
+                orderedLines.append(line)
+            }
         }
-        let config = ModelConfiguration(id: modelId)
-        let loaded = try await VLMModelFactory.shared.loadContainer(configuration: config)
-        self.modelContainer = loaded
-        return loaded
+        return orderedLines.joined(separator: " • ")
+    }
+
+    private func extractTopSentences(from text: String, maxSentences: Int) -> String {
+        let tokenizer = NLTokenizer(unit: .sentence)
+        tokenizer.string = text
+        var sentences: [String] = []
+
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            let sentence = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sentence.isEmpty {
+                sentences.append(sentence)
+            }
+            return sentences.count < maxSentences
+        }
+        return sentences.joined(separator: " ")
     }
 }

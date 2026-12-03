@@ -5,13 +5,12 @@ import UniformTypeIdentifiers
 @MainActor
 final class PipelineViewModel: ObservableObject {
     @AppStorage("tg_bot_token") var botToken: String = ""
-    @AppStorage("ig_session_id") var sessionCookie: String = ""
     @AppStorage("selected_destination") var selectedDestinationRaw: String = DestinationTarget.autoDetect.rawValue
     @AppStorage("selected_batch_size") var selectedBatchSize: Int = 1
 
     @Published var linkedVaultName: String = "Not Linked"
     @Published var creatorHandleInput: String = ""
-    @Published var statusLog: [String] = ["Ready."]
+    @Published var statusLog: [String] = ["Ready (Login-Free + Anti-Rate-Limit Mode)."]
     @Published var isProcessing: Bool = false
     @Published var showFolderPicker: Bool = false
     @Published var queue: [QueuedReelItem] = []
@@ -106,10 +105,14 @@ final class PipelineViewModel: ObservableObject {
     func processBatchQueue(poller: TelegramPoller? = nil) async {
         let items = queue
         queue.removeAll()
-        let processor = ReelMediaProcessor(sessionCookie: sessionCookie)
+        let processor = ReelMediaProcessor()
 
-        for item in items {
-            log("Processing \(item.url.lastPathComponent)...")
+        for (index, item) in items.enumerated() {
+            if index > 0 {
+                log("Anti-rate-limit pause (8–16s)...")
+                await processor.paceBetweenRequests()
+            }
+            log("Processing [\(index + 1)/\(items.count)] \(item.url.lastPathComponent)...")
             do {
                 let media = try await processor.downloadAndExtract(from: item.url)
                 defer { processor.cleanupTempFile(at: media.tempVideoURL) }
@@ -125,14 +128,18 @@ final class PipelineViewModel: ObservableObject {
     }
 
     func compileCreator(handle: String, notifyChatId: Int64? = nil, poller: TelegramPoller? = nil) async {
-        let crawler = ProfileReelsCrawler(sessionCookie: sessionCookie)
-        let processor = ReelMediaProcessor(sessionCookie: sessionCookie)
-        log("Crawling Reels for \(handle)...")
+        let crawler = ProfileReelsCrawler()
+        let processor = ReelMediaProcessor()
+        log("Crawling public Reels for \(handle)...")
 
         do {
             let urls = try await crawler.fetchRecentReelURLs(for: handle)
             log("Found \(urls.count) Reels for \(handle).")
-            for url in urls {
+            for (index, url) in urls.enumerated() {
+                if index > 0 {
+                    log("Anti-rate-limit pause (8–16s)...")
+                    await processor.paceBetweenRequests()
+                }
                 let media = try await processor.downloadAndExtract(from: url)
                 defer { processor.cleanupTempFile(at: media.tempVideoURL) }
 
@@ -176,9 +183,8 @@ struct ReelTextbookApp: App {
         WindowGroup {
             NavigationStack {
                 Form {
-                    Section("1. Telegram & Instagram Credentials") {
-                        SecureField("Telegram Bot Token", text: $vm.botToken)
-                        SecureField("Instagram sessionid (Optional)", text: $vm.sessionCookie)
+                    Section("1. Telegram Bot Token") {
+                        SecureField("Paste @BotFather Token", text: $vm.botToken)
                     }
 
                     Section("2. Obsidian Vault Folder") {

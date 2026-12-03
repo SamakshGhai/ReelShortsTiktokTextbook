@@ -1,13 +1,7 @@
 import Foundation
 
 final class ProfileReelsCrawler {
-    private let sessionCookie: String
-
-    init(sessionCookie: String) {
-        self.sessionCookie = sessionCookie.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    func fetchRecentReelURLs(for handle: String, limit: Int = 25) async throws -> [URL] {
+    func fetchRecentReelURLs(for handle: String, limit: Int = 20) async throws -> [URL] {
         let cleanHandle = handle.replacingOccurrences(of: "@", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHandle.isEmpty,
               let profileURL = URL(string: "https://www.instagram.com/\(cleanHandle)/reels/") else {
@@ -15,10 +9,8 @@ final class ProfileReelsCrawler {
         }
 
         var request = URLRequest(url: profileURL)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        if !sessionCookie.isEmpty {
-            request.setValue("sessionid=\(sessionCookie);", forHTTPHeaderField: "Cookie")
-        }
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
 
         let (data, _) = try await URLSession.shared.data(for: request)
         let html = String(data: data, encoding: .utf8) ?? ""

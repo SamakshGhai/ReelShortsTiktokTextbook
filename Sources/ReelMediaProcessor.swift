@@ -12,28 +12,36 @@ struct ExtractedReelMedia {
 }
 
 final class ReelMediaProcessor {
-    private let sessionCookie: String
+    private let userAgents = [
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+    ]
 
-    init(sessionCookie: String = "") {
-        self.sessionCookie = sessionCookie.trimmingCharacters(in: .whitespacesAndNewlines)
+    func paceBetweenRequests() async {
+        let jitterSeconds = Double.random(in: 8.0...16.0)
+        try? await Task.sleep(nanoseconds: UInt64(jitterSeconds * 1_000_000_000))
     }
 
     func downloadAndExtract(from reelURL: URL) async throws -> ExtractedReelMedia {
-        var request = URLRequest(url: reelURL)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-        if !sessionCookie.isEmpty {
-            request.setValue("sessionid=\(sessionCookie);", forHTTPHeaderField: "Cookie")
+        // 1. Try public /embed/ endpoint first (avoids login walls without cookies)
+        let embedURL = makeEmbedURL(from: reelURL)
+        var html = (try? await fetchHTML(from: embedURL)) ?? ""
+
+        // 2. Fallback to standard Reel URL if embed didn't return video metadata
+        if extractVideoURL(from: html) == nil {
+            await paceBetweenRequests()
+            html = (try? await fetchHTML(from: reelURL)) ?? html
         }
 
-        let (htmlData, _) = try await URLSession.shared.data(for: request)
-        let html = String(data: htmlData, encoding: .utf8) ?? ""
+        let caption = extractMetaContent(in: html, property: "og:description")
+            ?? extractRegexFirstMatch(in: html, pattern: #"class="Caption"[^>]*>(.*?)</div>"#, group: 1)?
+                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            ?? "Saved Instagram Reel"
 
-        let caption = extractMetaContent(in: html, property: "og:description") ?? "Saved Instagram Reel"
-        let handle = extractHandle(from: caption)
-        let videoURLString = extractMetaContent(in: html, property: "og:video")
-            ?? extractRegexFirstMatch(in: html, pattern: #"https://[^"\\]+\.mp4[^"\\]*"#)?
-                .replacingOccurrences(of: "\\u0026", with: "&")
-                .replacingOccurrences(of: "\\/", with: "/")
+        let handle = extractHandle(from: caption) ?? extractHandle(from: html)
+        let videoURLString = extractVideoURL(from: html)
 
         let tempFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("reel_\(UUID().uuidString).mp4")
@@ -63,6 +71,34 @@ final class ReelMediaProcessor {
 
     func cleanupTempFile(at url: URL) {
         try? FileManager.default.removeItem(at: url)
+    }
+
+    private func fetchHTML(from url: URL) async throws -> String {
+        var request = URLRequest(url: url)
+        request.setValue(userAgents.randomElement() ?? userAgents[0], forHTTPHeaderField: "User-Agent")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        let (data, _) = try await URLSession.shared.data(for: request)
+        return String(data: data, encoding: .utf8) ?? ""
+    }
+
+    private func makeEmbedURL(from url: URL) -> URL {
+        var clean = url.absoluteString.components(separatedBy: "?").first ?? url.absoluteString
+        if !clean.hasSuffix("/") { clean += "/" }
+        return URL(string: clean + "embed/") ?? url
+    }
+
+    private func extractVideoURL(from html: String) -> String? {
+        if let ogVideo = extractMetaContent(in: html, property: "og:video") {
+            return ogVideo.replacingOccurrences(of: "&amp;", with: "&")
+        }
+        if let rawMP4 = extractRegexFirstMatch(in: html, pattern: #"https://[^"\\]+\.mp4[^"\\]*"#) {
+            return rawMP4
+                .replacingOccurrences(of: "\\u0026", with: "&")
+                .replacingOccurrences(of: "\\/", with: "/")
+                .replacingOccurrences(of: "&amp;", with: "&")
+        }
+        return nil
     }
 
     private func transcribeAudio(from videoURL: URL) async throws -> String {
@@ -116,7 +152,7 @@ final class ReelMediaProcessor {
     }
 
     private func extractRegexFirstMatch(in text: String, pattern: String, group: Int = 0) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return nil }
         let range = NSRange(text.startIndex..., in: text)
         guard let match = regex.firstMatch(in: text, range: range),
               match.numberOfRanges > group,

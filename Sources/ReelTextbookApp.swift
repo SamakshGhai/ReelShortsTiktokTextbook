@@ -92,7 +92,7 @@ final class PipelineViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Path 1: Instant Share Sheet URL Handler (reeltextbook://save?url=...&dest=...)
+    // MARK: - Path 1: Invisible Share Sheet / URL Handler
 
     func handleIncomingURL(_ incoming: URL) async {
         guard incoming.scheme?.lowercased() == "reeltextbook" else { return }
@@ -324,6 +324,30 @@ final class PipelineViewModel: ObservableObject {
         let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
         let range = NSRange(text.startIndex..., in: text)
         return detector?.firstMatch(in: text, range: range)?.url
+    }
+}
+
+struct SaveReelIntent: AppIntent {
+    static var title: LocalizedStringResource = "Save Reel to Obsidian"
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Reel URL")
+    var reelURL: URL
+
+    @Parameter(title: "Destination", default: "Auto-Detect")
+    var destination: String
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        var components = URLComponents(string: "reeltextbook://save")!
+        components.queryItems = [
+            URLQueryItem(name: "url", value: reelURL.absoluteString),
+            URLQueryItem(name: "dest", value: destination)
+        ]
+        if let url = components.url {
+            await ReelTextbookApp.sharedViewModel.handleIncomingURL(url)
+        }
+        return .result()
     }
 }
 

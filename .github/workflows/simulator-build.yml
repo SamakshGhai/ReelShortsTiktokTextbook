@@ -1,0 +1,36 @@
+name: Build iOS Simulator App (Appetize)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+jobs:
+  build-simulator:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build Simulator .app (Unsigned)
+        run: |
+          xcodebuild \
+            -scheme ReelTextbook \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -configuration Debug \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+      - name: Zip .app for Appetize.io
+        run: |
+          cd build/Build/Products/Debug-iphonesimulator
+          zip -r ../../../../ReelTextbook-Simulator.zip ReelTextbook.app
+
+      - name: Upload Simulator Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReelTextbook-Simulator
+          path: ReelTextbook-Simulator.zip

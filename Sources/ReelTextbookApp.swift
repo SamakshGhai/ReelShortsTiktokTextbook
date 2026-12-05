@@ -60,7 +60,6 @@ final class PipelineViewModel: ObservableObject {
         }
     }
 
-    /// Continuous live listener while app is open (and 25s burst when triggered by Shortcuts).
     func startAutoListener(singleBurst: Bool = false) async {
         guard !botToken.isEmpty else { return }
         guard !isListening else { return }
@@ -80,7 +79,6 @@ final class PipelineViewModel: ObservableObject {
                     await handleUpdate(update, poller: poller)
                 }
 
-                // Trigger processing once destination + batch size are set and queue meets target
                 if !activeDestinationRaw.isEmpty, batchTarget > 0, queue.count >= batchTarget, !isProcessing {
                     await processBatchQueue(poller: poller)
                     if singleBurst { break }

@@ -3,10 +3,6 @@ options:
   bundleIdPrefix: com.stormextinct
   deploymentTarget:
     iOS: "18.0"
-packages:
-  mlx-swift-lm:
-    url: https://github.com/ml-explore/mlx-swift-lm
-    branch: main
 targets:
   ReelTextbook:
     type: application
@@ -39,8 +35,3 @@ targets:
       path: ReelTextbook.entitlements
       properties:
         com.apple.developer.kernel.increased-memory-limit: true
-    dependencies:
-      - package: mlx-swift-lm
-        product: MLXVLM
-      - package: mlx-swift-lm
-        product: MLXLMCommon

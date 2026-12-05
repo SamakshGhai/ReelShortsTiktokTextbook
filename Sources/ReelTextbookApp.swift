@@ -1,24 +1,52 @@
 import SwiftUI
+import UIKit
+import BackgroundTasks
 import AppIntents
 import UniformTypeIdentifiers
+
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static let bgTaskIdentifier = "com.reeltextbook.batchcompile"
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgTaskIdentifier, using: nil) { task in
+            guard let processingTask = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                await ReelTextbookApp.sharedViewModel.handleBackgroundProcessingTask(processingTask)
+            }
+        }
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
+    ) {
+        BackgroundDownloadManager.shared.systemCompletionHandler = completionHandler
+    }
+}
 
 @MainActor
 final class PipelineViewModel: ObservableObject {
     @AppStorage("tg_bot_token") var botToken: String = ""
-    @AppStorage("tg_active_destination") var activeDestinationRaw: String = ""
-    @AppStorage("tg_batch_target") var batchTarget: Int = 0
     @AppStorage("tg_active_chat_id") var activeChatId: Int = 0
 
     @Published var linkedVaultName: String = "Not Linked"
     @Published var creatorHandleInput: String = ""
-    @Published var statusLog: [String] = ["Ready (Auto-Listening Mode)."]
+    @Published var statusLog: [String] = ["Ready (Hybrid Share Sheet + BGProcessing Mode)."]
     @Published var isListening: Bool = false
     @Published var isProcessing: Bool = false
     @Published var showFolderPicker: Bool = false
     @Published var queue: [QueuedReelItem] = []
 
     private let defaults = UserDefaults.standard
-    private let queueKey = "tg_persisted_queue_urls"
+    private let queueKey = "tg_persisted_queue_items"
     private let writer = ObsidianVaultWriter()
     private let inference = SequentialInferenceEngine()
 
@@ -34,14 +62,18 @@ final class PipelineViewModel: ObservableObject {
     }
 
     private func saveQueue() {
-        let strings = queue.map(\.url.absoluteString)
-        defaults.set(strings, forKey: queueKey)
+        let encoded = queue.map { "\($0.destination.rawValue)|||\($0.url.absoluteString)" }
+        defaults.set(encoded, forKey: queueKey)
     }
 
     private func restoreQueue() {
-        let strings = defaults.stringArray(forKey: queueKey) ?? []
-        let dest = DestinationTarget(rawValue: activeDestinationRaw) ?? .autoDetect
-        queue = strings.compactMap { URL(string: $0) }.map { QueuedReelItem(url: $0, destination: dest) }
+        let encoded = defaults.stringArray(forKey: queueKey) ?? []
+        queue = encoded.compactMap { entry in
+            let parts = entry.components(separatedBy: "|||")
+            guard parts.count == 2, let url = URL(string: parts[1]) else { return nil }
+            let dest = DestinationTarget(rawValue: parts[0]) ?? .autoDetect
+            return QueuedReelItem(url: url, destination: dest)
+        }
     }
 
     func handleFolderSelection(_ result: Result<[URL], Error>) {
@@ -60,34 +92,94 @@ final class PipelineViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Path 1: Instant Share Sheet URL Handler (reeltextbook://save?url=...&dest=...)
+
+    func handleIncomingURL(_ incoming: URL) async {
+        guard incoming.scheme?.lowercased() == "reeltextbook" else { return }
+        let components = URLComponents(url: incoming, resolvingAgainstBaseURL: false)
+        let queryItems = components?.queryItems ?? []
+
+        guard let rawURL = queryItems.first(where: { $0.name == "url" })?.value,
+              let reelURL = extractFirstURL(in: rawURL) else {
+            log("Share Sheet link missing valid Reel URL.")
+            return
+        }
+
+        let destRaw = queryItems.first(where: { $0.name == "dest" })?.value ?? "Auto-Detect"
+        let target = DestinationTarget(rawValue: destRaw) ?? .autoDetect
+
+        if !queue.contains(where: { $0.url == reelURL }) {
+            queue.append(QueuedReelItem(url: reelURL, destination: target))
+            saveQueue()
+        }
+        log("Share Sheet received Reel → \(destRaw). Starting background pipeline...")
+        await processBatchQueue(destinationLabel: destRaw)
+    }
+
+    // MARK: - Path 2: BGProcessingTask (Overnight / Charging Telegram Drain)
+
+    func scheduleBackgroundProcessing() {
+        let request = BGProcessingTaskRequest(identifier: AppDelegate.bgTaskIdentifier)
+        request.requiresNetworkConnectivity = true
+        request.requiresExternalPower = false
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+
+    func handleBackgroundProcessingTask(_ task: BGProcessingTask) async {
+        scheduleBackgroundProcessing()
+
+        let worker = Task { @MainActor in
+            await startAutoListener(singleBurst: true)
+            if !queue.isEmpty {
+                await processBatchQueue(destinationLabel: "Auto-Detect")
+            }
+        }
+
+        task.expirationHandler = {
+            worker.cancel()
+        }
+
+        await worker.value
+        task.setTaskCompleted(success: true)
+    }
+
+    // MARK: - Live Telegram Poller
+
     func startAutoListener(singleBurst: Bool = false) async {
-        guard !botToken.isEmpty else { return }
-        guard !isListening else { return }
+        guard !botToken.isEmpty, !isListening else { return }
         isListening = true
         defer { isListening = false }
 
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        if singleBurst {
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "TelegramSync") {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
+        defer {
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
+
         let poller = TelegramPoller(token: botToken)
-        let burstDeadline = Date().addingTimeInterval(25)
+        let deadline = Date().addingTimeInterval(20)
 
         while !Task.isCancelled {
-            if singleBurst && Date() >= burstDeadline { break }
+            if singleBurst && Date() >= deadline { break }
             if botToken.isEmpty { break }
 
             do {
-                let updates = try await poller.fetchUpdates(timeout: 8)
+                let updates = try await poller.fetchUpdates(timeout: 2)
                 for update in updates {
                     await handleUpdate(update, poller: poller)
-                }
-
-                if !activeDestinationRaw.isEmpty, batchTarget > 0, queue.count >= batchTarget, !isProcessing {
-                    await processBatchQueue(poller: poller)
-                    if singleBurst { break }
                 }
             } catch is CancellationError {
                 break
             } catch {
-                log("Telegram poll error: \(error.localizedDescription)")
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
     }
@@ -97,28 +189,24 @@ final class PipelineViewModel: ObservableObject {
             await poller.answerCallback(id: cb.id)
             activeChatId = Int(chatId)
 
-            if data.hasPrefix("dest:") {
-                let chosen = String(data.dropFirst(5))
-                activeDestinationRaw = chosen
+            if data.hasPrefix("run:") {
+                let chosen = String(data.dropFirst(4))
                 let target = DestinationTarget(rawValue: chosen) ?? .autoDetect
+
+                if queue.isEmpty {
+                    await poller.sendMessage(chatId: chatId, text: "Queue already processed (check Obsidian).")
+                    return
+                }
+
                 for idx in queue.indices {
                     queue[idx].destination = target
                 }
-                log("Destination set: \(chosen)")
-                await poller.sendBatchKeyboard(
-                    chatId: chatId,
-                    text: "Destination: \(chosen) (\(queue.count) queued). Choose batch size:"
-                )
-            } else if data.hasPrefix("batch:") {
-                let count = Int(data.dropFirst(6)) ?? 1
-                batchTarget = count
-                log("Batch size set: \(count) (queued \(queue.count)/\(count))")
-                if queue.count < count {
-                    await poller.sendMessage(
-                        chatId: chatId,
-                        text: "Waiting for \(count) Reels (currently \(queue.count)/\(count)). Send more or /run anytime."
-                    )
-                }
+                saveQueue()
+                await poller.sendMessage(chatId: chatId, text: "Processing \(queue.count) Reel(s) → \(chosen)...")
+                await processBatchQueue(destinationLabel: chosen, poller: poller)
+            } else if data == "queue:hold" {
+                scheduleBackgroundProcessing()
+                await poller.sendMessage(chatId: chatId, text: "Holding \(queue.count) Reel(s). Will auto-compile when charging or on /run.")
             }
             return
         }
@@ -131,52 +219,45 @@ final class PipelineViewModel: ObservableObject {
                 await poller.sendMessage(chatId: msg.chat.id, text: "ReelTextbook connected. Forward any Instagram Reel.")
             } else if trimmed == "/run" {
                 if !queue.isEmpty {
-                    if activeDestinationRaw.isEmpty { activeDestinationRaw = DestinationTarget.autoDetect.rawValue }
-                    batchTarget = queue.count
+                    await poller.sendMessage(chatId: msg.chat.id, text: "Processing \(queue.count) Reel(s)...")
+                    await processBatchQueue(destinationLabel: "Auto-Detect", poller: poller)
                 }
             } else if trimmed.hasPrefix("@") {
                 await compileCreator(handle: trimmed, notifyChatId: msg.chat.id, poller: poller)
             } else if let url = extractFirstURL(in: trimmed) {
                 if !queue.contains(where: { $0.url == url }) {
-                    let dest = DestinationTarget(rawValue: activeDestinationRaw) ?? .autoDetect
-                    queue.append(QueuedReelItem(url: url, destination: dest))
+                    queue.append(QueuedReelItem(url: url, destination: .autoDetect))
                     saveQueue()
+                    scheduleBackgroundProcessing()
                 }
                 log("Queued Reel (\(queue.count))")
-
-                if activeDestinationRaw.isEmpty {
-                    await poller.sendDestinationKeyboard(
-                        chatId: msg.chat.id,
-                        text: "Saved Reel (\(queue.count)). Where should this go?"
-                    )
-                } else if batchTarget == 0 {
-                    await poller.sendBatchKeyboard(
-                        chatId: msg.chat.id,
-                        text: "Saved Reel (\(queue.count)). Destination: \(activeDestinationRaw). Choose batch size:"
-                    )
-                } else if queue.count < batchTarget {
-                    await poller.sendMessage(
-                        chatId: msg.chat.id,
-                        text: "Queued \(queue.count)/\(batchTarget)."
-                    )
-                }
+                await poller.sendQuickActionKeyboard(
+                    chatId: msg.chat.id,
+                    text: "Queued (\(queue.count)). Tap where to save & run:"
+                )
             }
         }
     }
 
-    func processBatchQueue(poller: TelegramPoller? = nil) async {
+    func processBatchQueue(destinationLabel: String = "Auto-Detect", poller: TelegramPoller? = nil) async {
         guard !isProcessing, !queue.isEmpty else { return }
         isProcessing = true
-        defer { isProcessing = false }
 
-        let countToTake = batchTarget > 0 ? min(batchTarget, queue.count) : queue.count
-        let items = Array(queue.prefix(countToTake))
-        queue.removeFirst(countToTake)
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "ReelBatchProcess") {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+        defer {
+            isProcessing = false
+            if bgTask != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTask)
+            }
+        }
+
+        let items = queue
+        queue.removeAll()
         saveQueue()
-
-        let finishedDest = activeDestinationRaw.isEmpty ? "Auto-Detect" : activeDestinationRaw
-        activeDestinationRaw = ""
-        batchTarget = 0
 
         let processor = ReelMediaProcessor()
         var savedCount = 0
@@ -205,7 +286,7 @@ final class PipelineViewModel: ObservableObject {
         if let activePoller, activeChatId != 0 {
             await activePoller.sendMessage(
                 chatId: Int64(activeChatId),
-                text: "Done! Saved \(savedCount)/\(items.count) Reel(s) to \(finishedDest) in Obsidian."
+                text: "Done! Saved \(savedCount)/\(items.count) Reel(s) to \(destinationLabel) in Obsidian."
             )
         }
     }
@@ -259,6 +340,7 @@ struct SyncTelegramReelsIntent: AppIntent {
 
 @main
 struct ReelTextbookApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @MainActor static let sharedViewModel = PipelineViewModel()
     @StateObject private var vm = ReelTextbookApp.sharedViewModel
     @Environment(\.scenePhase) private var scenePhase
@@ -288,7 +370,7 @@ struct ReelTextbookApp: App {
                             Circle()
                                 .fill(vm.isListening ? Color.green : Color.orange)
                                 .frame(width: 10, height: 10)
-                            Text(vm.isProcessing ? "Processing Reels..." : (vm.isListening ? "Auto-Listening to Telegram..." : "Waiting for Bot Token"))
+                            Text(vm.isProcessing ? "Processing Reels..." : (vm.isListening ? "Auto-Listening + BG Scheduled" : "Waiting for Bot Token"))
                                 .foregroundStyle(.secondary)
                         }
 
@@ -320,6 +402,14 @@ struct ReelTextbookApp: App {
                     }
                 }
                 .navigationTitle("ReelTextbook")
+                .onOpenURL { url in
+                    Task { await vm.handleIncomingURL(url) }
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .background {
+                        vm.scheduleBackgroundProcessing()
+                    }
+                }
                 .task(id: "\(vm.botToken)-\(scenePhase == .active)") {
                     if scenePhase == .active, !vm.botToken.isEmpty {
                         await vm.startAutoListener(singleBurst: false)

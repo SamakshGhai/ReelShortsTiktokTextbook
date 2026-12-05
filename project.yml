@@ -13,6 +13,18 @@ targets:
     platform: iOS
     sources:
       - Sources
+    info:
+      path: Info.plist
+      properties:
+        UIBackgroundModes:
+          - fetch
+          - processing
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.reeltextbook.batchcompile
+        CFBundleURLTypes:
+          - CFBundleURLName: com.stormextinct.ReelTextbook.url
+            CFBundleURLSchemes:
+              - reeltextbook
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.stormextinct.ReelTextbook

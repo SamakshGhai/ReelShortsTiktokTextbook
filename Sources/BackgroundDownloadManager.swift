@@ -14,11 +14,9 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate {
         let config = URLSessionConfiguration.background(withIdentifier: "com.reeltextbook.bgdownload")
         config.sessionSendsLaunchEvents = true
         config.isDiscretionary = false
-        config.shouldUseExtendedBackgroundExecution = true
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
 
-    /// Drop-in replacement for URLSession.shared.download(from:) that survives app backgrounding.
     func downloadFile(from url: URL) async throws -> URL {
         var request = URLRequest(url: url)
         request.setValue(
@@ -37,8 +35,6 @@ final class BackgroundDownloadManager: NSObject, URLSessionDownloadDelegate {
             task.resume()
         }
     }
-
-    // MARK: - URLSessionDownloadDelegate
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         let tempCopy = FileManager.default.temporaryDirectory

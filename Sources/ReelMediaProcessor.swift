@@ -50,7 +50,7 @@ final class ReelMediaProcessor {
         var frames: [UIImage] = []
 
         if let videoURLString, let directVideoURL = URL(string: videoURLString) {
-            let (downloadedTemp, _) = try await URLSession.shared.download(from: directVideoURL)
+            let downloadedTemp = try await BackgroundDownloadManager.shared.downloadFile(from: directVideoURL)
             try? FileManager.default.removeItem(at: tempFile)
             try FileManager.default.moveItem(at: downloadedTemp, to: tempFile)
 

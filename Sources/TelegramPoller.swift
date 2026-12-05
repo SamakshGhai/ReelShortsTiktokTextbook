@@ -17,7 +17,7 @@ final class TelegramPoller {
         self.token = token
     }
 
-    func fetchUpdates(timeout: Int = 10) async throws -> [TGUpdate] {
+    func fetchUpdates(timeout: Int = 2) async throws -> [TGUpdate] {
         var components = URLComponents(string: "https://api.telegram.org/bot\(token)/getUpdates")!
         components.queryItems = [
             URLQueryItem(name: "offset", value: "\(lastUpdateId)"),
@@ -25,7 +25,7 @@ final class TelegramPoller {
             URLQueryItem(name: "allowed_updates", value: "[\"message\",\"callback_query\"]")
         ]
         var request = URLRequest(url: components.url!)
-        request.timeoutInterval = TimeInterval(timeout + 5)
+        request.timeoutInterval = TimeInterval(timeout + 4)
 
         let (data, _) = try await URLSession.shared.data(for: request)
         let decoded = try JSONDecoder().decode(TGUpdatesResponse.self, from: data)
@@ -37,36 +37,22 @@ final class TelegramPoller {
         return updates
     }
 
-    func sendDestinationKeyboard(chatId: Int64, text: String) async {
+    func sendQuickActionKeyboard(chatId: Int64, text: String) async {
         let payload: [String: Any] = [
             "chat_id": chatId,
             "text": text,
             "reply_markup": [
                 "inline_keyboard": [
                     [
-                        ["text": "My Saves", "callback_data": "dest:My Saves"],
-                        ["text": "Auto-Detect", "callback_data": "dest:Auto-Detect"]
+                        ["text": "My Saves • Run", "callback_data": "run:My Saves"],
+                        ["text": "Auto-Detect • Run", "callback_data": "run:Auto-Detect"]
                     ],
                     [
-                        ["text": "Person A", "callback_data": "dest:Person A"],
-                        ["text": "Person B", "callback_data": "dest:Person B"]
-                    ]
-                ]
-            ]
-        ]
-        await postJSON(method: "sendMessage", payload: payload)
-    }
-
-    func sendBatchKeyboard(chatId: Int64, text: String) async {
-        let payload: [String: Any] = [
-            "chat_id": chatId,
-            "text": text,
-            "reply_markup": [
-                "inline_keyboard": [
+                        ["text": "Person A • Run", "callback_data": "run:Person A"],
+                        ["text": "Person B • Run", "callback_data": "run:Person B"]
+                    ],
                     [
-                        ["text": "Run Now (1)", "callback_data": "batch:1"],
-                        ["text": "Wait for 10", "callback_data": "batch:10"],
-                        ["text": "Wait for 100", "callback_data": "batch:100"]
+                        ["text": "Keep Queuing (Batch)", "callback_data": "queue:hold"]
                     ]
                 ]
             ]

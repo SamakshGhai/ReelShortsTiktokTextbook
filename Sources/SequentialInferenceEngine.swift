@@ -1,104 +1,91 @@
 import Foundation
-import UIKit
 import Vision
-import NaturalLanguage
+import UIKit
 
-actor SequentialInferenceEngine {
-    func analyze(
-        media: ExtractedReelMedia,
-        sourceURL: URL,
-        destination: DestinationTarget,
-        forcedCreator: String? = nil
-    ) async -> AnalyzedReelNote {
+struct ReelSynthesis {
+    let title: String
+    let creator: String
+    let onScreenText: String
+    let keyTakeaways: [String]
+}
+
+final class SequentialInferenceEngine {
+
+    func synthesize(media: ExtractedReelMedia, forcedCreator: String? = nil) async -> ReelSynthesis {
         let onScreenText = extractOnScreenText(from: media.keyframes)
-
-        let combinedContext = """
-        Caption: \(media.caption)
-        Spoken Transcript: \(media.transcript.isEmpty ? "None" : media.transcript)
-        On-Screen Text: \(onScreenText.isEmpty ? "None" : onScreenText)
-        """
-
-        let chapter = TextbookRouter.classifyChapter(from: combinedContext)
         let creator = forcedCreator ?? media.creatorHandle
 
-        let sourceNarrative = [media.transcript, onScreenText, media.caption]
-            .first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? media.caption
-        let summary = extractTopSentences(from: sourceNarrative, maxSentences: 2)
-
-        var takeaways: [String] = []
-        if !onScreenText.isEmpty {
-            takeaways.append("**On-Screen Visuals:** \(onScreenText.prefix(280))")
-        }
-        if !media.transcript.isEmpty {
-            takeaways.append("**Spoken Audio:** \(media.transcript.prefix(280))")
-        }
-        if !media.caption.isEmpty && media.caption != "Saved Instagram Reel" {
-            takeaways.append("**Caption Context:** \(media.caption.prefix(240))")
-        }
-        if takeaways.isEmpty {
-            takeaways.append("Saved Reel reference (no spoken audio or on-screen text detected).")
-        }
-
-        let rawTitle = onScreenText.components(separatedBy: .newlines).first(where: { $0.count > 6 })
-            ?? media.caption
-        let cleanTitle = String(rawTitle.prefix(64))
-            .replacingOccurrences(of: "\n", with: " ")
+        let cleanVisuals = media.visualDescription
+            .components(separatedBy: CharacterSet.newlines)
+            .filter {
+                let up = $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                return !up.hasPrefix("CATEGORY:") && !up.hasPrefix("SUBCATEGORY:")
+            }
+            .joined(separator: "\n")
+            .replacingOccurrences(of: "VISUALS:", with: "", options: .caseInsensitive)
             .trimmingCharacters(in: .whitespacesAndNewlines)
 
-        return AnalyzedReelNote(
-            title: cleanTitle.isEmpty ? "Reel Insight" : cleanTitle,
-            chapterFolder: chapter,
-            creatorHandle: creator,
-            summary: summary.isEmpty ? media.caption : summary,
-            keyTakeaways: takeaways,
-            transcriptExcerpt: media.transcript,
-            sourceURL: sourceURL,
-            destination: destination
+        let title = deriveTitle(
+            caption: media.caption,
+            transcript: media.transcript,
+            onScreenText: onScreenText,
+            visuals: cleanVisuals,
+            shortcode: media.shortcode
+        )
+
+        let combined = [media.caption, media.transcript, onScreenText, cleanVisuals].joined(separator: ". ")
+        let sentences = combined
+            .components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 24 && $0.count <= 220 }
+
+        let unique = Array(NSOrderedSet(array: sentences)).compactMap { $0 as? String }
+        let takeaways = unique.isEmpty
+            ? ["Captured from Instagram Reel (@\(creator)) for reference."]
+            : Array(unique.prefix(4))
+
+        return ReelSynthesis(
+            title: title,
+            creator: creator,
+            onScreenText: onScreenText,
+            keyTakeaways: takeaways
         )
     }
 
-    func unloadModel() {
-        // Vision and NaturalLanguage release resources automatically after each Reel.
-    }
-
     private func extractOnScreenText(from images: [UIImage]) -> String {
-        var seenLines = Set<String>()
-        var orderedLines: [String] = []
-
-        for image in images {
+        var collected: [String] = []
+        for image in images.prefix(4) {
             guard let cgImage = image.cgImage else { continue }
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
             request.usesLanguageCorrection = true
-
             let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
             try? handler.perform([request])
-
-            let observations = request.results ?? []
-            for obs in observations {
-                guard let line = obs.topCandidates(1).first?.string
-                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                      line.count > 2,
-                      !seenLines.contains(line) else { continue }
-                seenLines.insert(line)
-                orderedLines.append(line)
-            }
+            let strings = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+            collected.append(contentsOf: strings)
         }
-        return orderedLines.joined(separator: " • ")
+        let unique = Array(NSOrderedSet(array: collected)).compactMap { $0 as? String }
+        return unique.joined(separator: "\n")
     }
 
-    private func extractTopSentences(from text: String, maxSentences: Int) -> String {
-        let tokenizer = NLTokenizer(unit: .sentence)
-        tokenizer.string = text
-        var sentences: [String] = []
+    private func deriveTitle(
+        caption: String,
+        transcript: String,
+        onScreenText: String,
+        visuals: String,
+        shortcode: String
+    ) -> String {
+        let rawTitle = onScreenText.components(separatedBy: CharacterSet.newlines).first(where: { $0.count > 6 })
+            ?? caption.components(separatedBy: CharacterSet(charactersIn: ".!?\n")).first(where: { $0.trimmingCharacters(in: .whitespaces).count > 6 })
+            ?? transcript.components(separatedBy: CharacterSet(charactersIn: ".!?\n")).first(where: { $0.trimmingCharacters(in: .whitespaces).count > 6 })
+            ?? visuals.components(separatedBy: CharacterSet(charactersIn: ".!?\n")).first(where: { $0.trimmingCharacters(in: .whitespaces).count > 6 })
+            ?? "Instagram Reel \(shortcode)"
 
-        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-            let sentence = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !sentence.isEmpty {
-                sentences.append(sentence)
-            }
-            return sentences.count < maxSentences
-        }
-        return sentences.joined(separator: " ")
+        let words = rawTitle
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: " ")
+            .prefix(10)
+        let joined = words.joined(separator: " ")
+        return joined.isEmpty ? "Instagram Reel \(shortcode)" : joined
     }
 }

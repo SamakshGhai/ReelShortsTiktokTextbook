@@ -1,17 +1,5 @@
 import Foundation
 
-struct ProcessedReelNote {
-    let shortcode: String
-    let url: String
-    let account: String
-    let caption: String
-    let transcript: String
-    let visualNotes: String
-    let destination: String
-    let mediaType: String
-    let postDate: String
-}
-
 final class ObsidianVaultWriter {
     static let defaultTextbookName = "Reel-Textbook"
     private let bookmarkKey = "obsidian_vault_bookmark"
@@ -104,7 +92,7 @@ final class ObsidianVaultWriter {
     // MARK: - Note Writing API
 
     @discardableResult
-    func write(note: ProcessedReelNote) throws -> String {
+    func write(note: AnalyzedReelNote) throws -> String {
         guard let vaultURL = resolveVaultURL() else {
             throw NSError(
                 domain: "ObsidianVaultWriter",

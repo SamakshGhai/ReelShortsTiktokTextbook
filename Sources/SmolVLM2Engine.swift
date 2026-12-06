@@ -74,3 +74,215 @@ final class SmolVLM2Engine: @unchecked Sendable {
         var chunkDescriptions: [String] = []
         var idx = 0
         while idx < capped.count {
+            let batch = Array(capped[idx..<min(idx + 2, capped.count)])
+            let includeClassification = (idx == 0)
+            if let text = runOneShotInference(
+                images: batch,
+                caption: caption,
+                transcript: transcript,
+                taxonomyContext: taxonomyContext,
+                includeClassification: includeClassification
+            ), !text.isEmpty {
+                chunkDescriptions.append(text)
+            }
+            idx += 2
+        }
+        return chunkDescriptions.joined(separator: "\n\n")
+        #else
+        return "_LlamaSwift runtime not linked in build._"
+        #endif
+    }
+
+    #if canImport(LlamaSwift)
+    private func runOneShotInference(
+        images: [UIImage],
+        caption: String,
+        transcript: String,
+        taxonomyContext: String,
+        includeClassification: Bool
+    ) -> String? {
+        llama_backend_init()
+        defer { llama_backend_free() }
+
+        var mparams = llama_model_default_params()
+        mparams.n_gpu_layers = 99
+        guard let model = llama_model_load_from_file(modelFileURL.path, mparams) else {
+            return nil
+        }
+        defer { llama_model_free(model) }
+
+        var cparams = llama_context_default_params()
+        cparams.n_ctx = 4096
+        cparams.n_batch = 512
+        cparams.n_ubatch = 512
+        cparams.n_threads = 4
+        cparams.n_threads_batch = 4
+        guard let lctx = llama_init_from_model(model, cparams) else {
+            return nil
+        }
+        defer { llama_free(lctx) }
+
+        var mtmdParams = mtmd_context_params_default()
+        mtmdParams.use_gpu = true
+        mtmdParams.n_threads = 4
+        guard let mctx = mtmd_init_from_file(mmprojFileURL.path, model, mtmdParams) else {
+            return nil
+        }
+        defer { mtmd_free(mctx) }
+
+        var bitmaps: [OpaquePointer?] = []
+        defer {
+            for bmp in bitmaps {
+                if let bmp { mtmd_bitmap_free(bmp) }
+            }
+        }
+
+        for img in images {
+            if let bmp = makeBitmap(from: img) {
+                bitmaps.append(bmp)
+            }
+        }
+        guard !bitmaps.isEmpty else { return nil }
+
+        let marker = String(cString: mtmd_default_marker())
+        let imageMarkers = Array(repeating: marker, count: bitmaps.count).joined(separator: "\n")
+
+        let cleanCaption = String(caption.prefix(350)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTranscript = String(transcript.prefix(450)).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let prompt: String
+        if includeClassification {
+            prompt = """
+            <|im_start|>User:\(imageMarkers)
+            Caption: \(cleanCaption.isEmpty ? "None" : cleanCaption)
+            Spoken Transcript: \(cleanTranscript.isEmpty ? "None" : cleanTranscript)
+            Existing Textbook Chapters:
+            \(taxonomyContext.isEmpty ? "None yet" : taxonomyContext)
+
+            Classify the PRIMARY subject of this video strictly. Do NOT guess AI or Tech unless the video is genuinely about software, AI, or hardware.
+            - If an existing Chapter and Subchapter above accurately match the primary subject, use their exact names.
+            - Otherwise, create a concise, accurate Chapter and Subchapter for the true topic (e.g., Fitness & Strength Training, Cooking & Nutrition, Automotive, Personal Finance, Software Engineering).
+
+            Reply in this exact 3-line format:
+            CATEGORY: <Chapter Name>
+            SUBCATEGORY: <Subchapter Name>
+            VISUALS: <concrete description of what is shown, actions, tools/equipment, UI, and visible text><end_of_utterance>
+            Assistant:
+            """
+        } else {
+            prompt = """
+            <|im_start|>User:\(imageMarkers)
+            Describe clearly and concretely what is happening in these subsequent frames: identify specific objects, actions, tools/equipment, UI screens, and any visible text.<end_of_utterance>
+            Assistant:
+            """
+        }
+
+        guard let chunks = mtmd_input_chunks_init() else { return nil }
+        defer { mtmd_input_chunks_free(chunks) }
+
+        let tokenizeStatus: Int32 = prompt.withCString { cPrompt in
+            var textInput = mtmd_input_text(
+                text: cPrompt,
+                text_len: Int(strlen(cPrompt)),
+                add_special: true,
+                parse_special: true
+            )
+            return bitmaps.withUnsafeBufferPointer { buf in
+                mtmd_tokenize(mctx, chunks, &textInput, buf.baseAddress, buf.count)
+            }
+        }
+        guard tokenizeStatus == 0 else { return nil }
+
+        var nPast: llama_pos = 0
+        let evalStatus = mtmd_helper_eval_chunks(
+            mctx,
+            lctx,
+            chunks,
+            nPast,
+            0,
+            Int32(cparams.n_batch),
+            true,
+            &nPast
+        )
+        guard evalStatus == 0 else { return nil }
+
+        let sparams = llama_sampler_chain_default_params()
+        guard let sampler = llama_sampler_chain_init(sparams) else { return nil }
+        defer { llama_sampler_free(sampler) }
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.2))
+        llama_sampler_chain_add(sampler, llama_sampler_init_dist(42))
+
+        let vocab = llama_model_get_vocab(model)
+        var batch = llama_batch_init(512, 0, 1)
+        defer { llama_batch_free(batch) }
+
+        var outputBytes: [CChar] = []
+        let maxNewTokens = includeClassification ? 320 : 220
+
+        for _ in 0..<maxNewTokens {
+            let token = llama_sampler_sample(sampler, lctx, -1)
+            if llama_vocab_is_eog(vocab, token) {
+                break
+            }
+
+            var buf = [CChar](repeating: 0, count: 128)
+            let len = llama_token_to_piece(vocab, token, &buf, Int32(buf.count), 0, true)
+            if len > 0 {
+                outputBytes.append(contentsOf: buf.prefix(Int(len)))
+            }
+
+            batch.n_tokens = 1
+            batch.token[0] = token
+            batch.pos[0] = nPast
+            batch.n_seq_id[0] = 1
+            batch.seq_id[0]![0] = 0
+            batch.logits[0] = 1
+
+            if llama_decode(lctx, batch) != 0 {
+                break
+            }
+            nPast += 1
+        }
+
+        outputBytes.append(0)
+        return String(cString: outputBytes)
+            .replacingOccurrences(of: "<end_of_utterance>", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func makeBitmap(from image: UIImage) -> OpaquePointer? {
+        guard let cgImage = image.cgImage else { return nil }
+        let width = cgImage.width
+        let height = cgImage.height
+        let bytesPerPixel = 4
+        let bytesPerRow = width * bytesPerPixel
+        var rgba = [UInt8](repeating: 0, count: height * bytesPerRow)
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let context = CGContext(
+                data: &rgba,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: bytesPerRow,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return nil
+        }
+
+        context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var rgb = [UInt8](repeating: 0, count: width * height * 3)
+        for i in 0..<(width * height) {
+            rgb[i * 3] = rgba[i * 4]
+            rgb[i * 3 + 1] = rgba[i * 4 + 1]
+            rgb[i * 3 + 2] = rgba[i * 4 + 2]
+        }
+
+        return rgb.withUnsafeBufferPointer { buf in
+            mtmd_bitmap_init(UInt32(width), UInt32(height), buf.baseAddress)
+        }
+    }
+    #endif
+}

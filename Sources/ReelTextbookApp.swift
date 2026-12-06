@@ -1,194 +1,551 @@
-import Foundation
-import AVFoundation
-import Speech
+import SwiftUI
 import UIKit
+import BackgroundTasks
+import AppIntents
+import UniformTypeIdentifiers
 
-struct ExtractedReelMedia {
-    let tempVideoURL: URL
-    let transcript: String
-    let caption: String
-    let creatorHandle: String?
-    let keyframes: [UIImage]
-    let visualDescription: String
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    static let bgTaskIdentifier = "com.reeltextbook.batchcompile"
 
-    init(
-        tempVideoURL: URL,
-        transcript: String,
-        caption: String,
-        creatorHandle: String?,
-        keyframes: [UIImage],
-        visualDescription: String = ""
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgTaskIdentifier, using: nil) { task in
+            guard let processingTask = task as? BGProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            Task { @MainActor in
+                await ReelTextbookApp.sharedViewModel.handleBackgroundProcessingTask(processingTask)
+            }
+        }
+        _ = BackgroundDownloadManager.shared
+        return true
+    }
+
+    func application(
+        _ application: UIApplication,
+        handleEventsForBackgroundURLSession identifier: String,
+        completionHandler: @escaping () -> Void
     ) {
-        self.tempVideoURL = tempVideoURL
-        self.transcript = transcript
-        self.caption = caption
-        self.creatorHandle = creatorHandle
-        self.keyframes = keyframes
-        self.visualDescription = visualDescription
+        BackgroundDownloadManager.shared.systemCompletionHandler = completionHandler
     }
 }
 
-final class ReelMediaProcessor {
-    private let userAgents = [
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
-    ]
+@MainActor
+final class PipelineViewModel: ObservableObject {
+    @AppStorage("tg_bot_token") var botToken: String = ""
+    @AppStorage("tg_active_chat_id") var activeChatId: Int = 0
 
-    func paceBetweenRequests() async {
-        let jitterSeconds = Double.random(in: 8.0...16.0)
-        try? await Task.sleep(nanoseconds: UInt64(jitterSeconds * 1_000_000_000))
+    @Published var linkedVaultName: String = "Not Linked"
+    @Published var creatorHandleInput: String = ""
+    @Published var statusLog: [String] = ["Ready (SmolVLM2-2.2B + Dynamic Textbook Mode)."]
+    @Published var isListening: Bool = false
+    @Published var isProcessing: Bool = false
+    @Published var showFolderPicker: Bool = false
+    @Published var showSavedBrowserSheet: Bool = false
+    @Published var smolVLMReady: Bool = false
+    @Published var isDownloadingModel: Bool = false
+    @Published var queue: [QueuedReelItem] = []
+
+    private let defaults = UserDefaults.standard
+    private let queueKey = "tg_persisted_queue_items"
+    private var customDestinations: [String: String] = [:]
+    private let writer = ObsidianVaultWriter()
+    private let inference = SequentialInferenceEngine()
+
+    init() {
+        if let url = writer.resolveVaultURL() {
+            linkedVaultName = url.lastPathComponent
+        }
+        restoreQueue()
+        Task {
+            smolVLMReady = await SmolVLM2Engine.shared.isModelReady()
+        }
     }
 
-    func downloadAndExtract(from reelURL: URL, cookieHeader: String? = nil) async throws -> ExtractedReelMedia {
-        let embedURL = makeEmbedURL(from: reelURL)
-        var html = (try? await fetchHTML(from: embedURL, cookieHeader: cookieHeader)) ?? ""
+    func log(_ message: String) {
+        statusLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] \(message)", at: 0)
+    }
 
-        if extractVideoURL(from: html) == nil {
-            html = (try? await fetchHTML(from: reelURL, cookieHeader: cookieHeader)) ?? html
+    func downloadSmolVLM2() async {
+        guard !isDownloadingModel else { return }
+        isDownloadingModel = true
+        defer { isDownloadingModel = false }
+        do {
+            try await SmolVLM2Engine.shared.downloadModels { [weak self] msg in
+                Task { @MainActor in
+                    self?.log(msg)
+                }
+            }
+            smolVLMReady = await SmolVLM2Engine.shared.isModelReady()
+        } catch {
+            log("Model download failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func saveQueue() {
+        let encoded = queue.map { item -> String in
+            let dest = customDestinations[item.url.absoluteString] ?? item.destination.rawValue
+            return "\(dest)|||\(item.url.absoluteString)"
+        }
+        defaults.set(encoded, forKey: queueKey)
+    }
+
+    private func restoreQueue() {
+        let encoded = defaults.stringArray(forKey: queueKey) ?? []
+        queue = encoded.compactMap { entry in
+            let parts = entry.components(separatedBy: "|||")
+            guard parts.count == 2, let url = URL(string: parts[1]) else { return nil }
+            customDestinations[url.absoluteString] = parts[0]
+            let dest = DestinationTarget(rawValue: parts[0]) ?? .autoDetect
+            return QueuedReelItem(url: url, destination: dest)
+        }
+    }
+
+    func handleFolderSelection(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            do {
+                try writer.saveVaultBookmark(url: url)
+                linkedVaultName = url.lastPathComponent
+                log("Linked Obsidian folder: \(url.lastPathComponent)")
+            } catch {
+                log("Bookmark error: \(error.localizedDescription)")
+            }
+        case .failure(let error):
+            log("Folder picker error: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Path 1: Share Sheet / Shortcut URL Handler
+
+    func handleIncomingURL(_ incoming: URL) async {
+        guard incoming.scheme?.lowercased() == "reeltextbook" else { return }
+        let components = URLComponents(url: incoming, resolvingAgainstBaseURL: false)
+        let queryItems = components?.queryItems ?? []
+
+        guard let rawURL = queryItems.first(where: { $0.name == "url" })?.value,
+              let reelURL = extractFirstURL(in: rawURL) else {
+            log("Share Sheet link missing valid Reel URL.")
+            return
         }
 
-        let caption = extractMetaContent(in: html, property: "og:description")
-            ?? extractRegexFirstMatch(in: html, pattern: #"class="Caption"[^>]*>(.*?)</div>"#, group: 1)?
-                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "Saved Instagram Reel"
+        let rawDest = queryItems.first(where: { $0.name == "dest" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let destLabel = rawDest.isEmpty ? "Auto-Detect" : rawDest
+        let target = DestinationTarget(rawValue: destLabel) ?? .autoDetect
 
-        let handle = extractHandle(from: caption) ?? extractHandle(from: html)
-        let videoURLString = extractVideoURL(from: html)
-
-        let tempFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reel_\(UUID().uuidString).mp4")
-
-        var transcript = ""
-        var frames: [UIImage] = []
-        var visualDescription = ""
-
-        if let videoURLString, let directVideoURL = URL(string: videoURLString) {
-            let downloadedTemp = try await BackgroundDownloadManager.shared.downloadFile(from: directVideoURL)
-            try? FileManager.default.removeItem(at: tempFile)
-            try FileManager.default.moveItem(at: downloadedTemp, to: tempFile)
-
-            transcript = (try? await transcribeAudio(from: tempFile)) ?? ""
-            frames = await extractKeyframes(from: tempFile, count: 4, maxWidth: 768)
-            visualDescription = await SmolVLM2Engine.shared.describeKeyframes(frames)
-        } else {
-            FileManager.default.createFile(atPath: tempFile.path, contents: Data())
+        customDestinations[reelURL.absoluteString] = destLabel
+        if !queue.contains(where: { $0.url == reelURL }) {
+            queue.append(QueuedReelItem(url: reelURL, destination: target))
+            saveQueue()
         }
-
-        return ExtractedReelMedia(
-            tempVideoURL: tempFile,
-            transcript: transcript,
-            caption: caption,
-            creatorHandle: handle,
-            keyframes: frames,
-            visualDescription: visualDescription
-        )
+        log("Received Reel → '\(destLabel)'. Running SmolVLM2-2.2B & indexing...")
+        await processBatchQueue(destinationLabel: destLabel)
     }
 
-    func cleanupTempFile(at url: URL) {
-        try? FileManager.default.removeItem(at: url)
+    // MARK: - Path 2: BGProcessingTask
+
+    func scheduleBackgroundProcessing() {
+        let request = BGProcessingTaskRequest(identifier: AppDelegate.bgTaskIdentifier)
+        request.requiresNetworkConnectivity = true
+        request.requiresExternalPower = false
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
     }
 
-    private func fetchHTML(from url: URL, cookieHeader: String?) async throws -> String {
-        var request = URLRequest(url: url)
-        request.setValue(userAgents.randomElement() ?? userAgents[0], forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
-        if let cookieHeader, !cookieHeader.isEmpty {
-            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
-        }
-        let (data, _) = try await URLSession.shared.data(for: request)
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    private func makeEmbedURL(from url: URL) -> URL {
-        var clean = url.absoluteString.components(separatedBy: "?").first ?? url.absoluteString
-        if !clean.hasSuffix("/") { clean += "/" }
-        return URL(string: clean + "embed/") ?? url
-    }
-
-    private func extractVideoURL(from html: String) -> String? {
-        if let ogVideo = extractMetaContent(in: html, property: "og:video") {
-            return ogVideo.replacingOccurrences(of: "&amp;", with: "&")
-        }
-        if let rawMP4 = extractRegexFirstMatch(in: html, pattern: #"https://[^"\\]+\.mp4[^"\\]*"#) {
-            return rawMP4
-                .replacingOccurrences(of: "\\u0026", with: "&")
-                .replacingOccurrences(of: "\\/", with: "/")
-                .replacingOccurrences(of: "&amp;", with: "&")
-        }
-        return nil
-    }
-
-    private func transcribeAudio(from videoURL: URL) async throws -> String {
-        let authStatus = await withCheckedContinuation { continuation in
-            SFSpeechRecognizer.requestAuthorization { status in
-                continuation.resume(returning: status)
+    func handleBackgroundProcessingTask(_ task: BGProcessingTask) async {
+        scheduleBackgroundProcessing()
+        let worker = Task { @MainActor in
+            await startAutoListener(singleBurst: true)
+            if !queue.isEmpty {
+                await processBatchQueue(destinationLabel: "Auto-Detect")
             }
         }
-        guard authStatus == .authorized, let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
-            return ""
+        task.expirationHandler = { worker.cancel() }
+        await worker.value
+        task.setTaskCompleted(success: true)
+    }
+
+    // MARK: - Live Telegram Poller
+
+    func startAutoListener(singleBurst: Bool = false) async {
+        guard !botToken.isEmpty, !isListening else { return }
+        isListening = true
+        defer { isListening = false }
+
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        if singleBurst {
+            bgTask = UIApplication.shared.beginBackgroundTask(withName: "TelegramSync") {
+                UIApplication.shared.endBackgroundTask(bgTask)
+                bgTask = .invalid
+            }
+        }
+        defer {
+            if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
         }
 
-        let request = SFSpeechURLRecognitionRequest(url: videoURL)
-        request.requiresOnDeviceRecognition = true
+        let poller = TelegramPoller(token: botToken)
+        let deadline = Date().addingTimeInterval(20)
 
-        return try await withCheckedThrowingContinuation { continuation in
-            recognizer.recognitionTask(with: request) { result, error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else if let result, result.isFinal {
-                    continuation.resume(returning: result.bestTranscription.formattedString)
+        while !Task.isCancelled {
+            if singleBurst && Date() >= deadline { break }
+            if botToken.isEmpty { break }
+
+            do {
+                let updates = try await poller.fetchUpdates(timeout: 2)
+                for update in updates {
+                    await handleUpdate(update, poller: poller)
+                }
+            } catch is CancellationError {
+                break
+            } catch {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+        }
+    }
+
+    private func handleUpdate(_ update: TGUpdate, poller: TelegramPoller) async {
+        if let cb = update.callbackQuery, let data = cb.data, let chatId = cb.message?.chat.id {
+            await poller.answerCallback(id: cb.id)
+            activeChatId = Int(chatId)
+
+            if data.hasPrefix("run:") {
+                let chosen = String(data.dropFirst(4))
+                let target = DestinationTarget(rawValue: chosen) ?? .autoDetect
+                if queue.isEmpty {
+                    await poller.sendMessage(chatId: chatId, text: "Queue already processed (check Obsidian).")
+                    return
+                }
+                for idx in queue.indices {
+                    queue[idx].destination = target
+                    customDestinations[queue[idx].url.absoluteString] = chosen
+                }
+                saveQueue()
+                await poller.sendMessage(chatId: chatId, text: "Processing \(queue.count) Reel(s) → \(chosen)...")
+                await processBatchQueue(destinationLabel: chosen, poller: poller)
+            } else if data == "queue:hold" {
+                scheduleBackgroundProcessing()
+                await poller.sendMessage(chatId: chatId, text: "Holding \(queue.count) Reel(s).")
+            }
+            return
+        }
+
+        if let msg = update.message, let text = msg.text {
+            activeChatId = Int(msg.chat.id)
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if trimmed == "/start" {
+                await poller.sendMessage(chatId: msg.chat.id, text: "ReelTextbook connected. Forward any Instagram Reel.")
+            } else if trimmed == "/run" {
+                if !queue.isEmpty {
+                    await poller.sendMessage(chatId: msg.chat.id, text: "Processing \(queue.count) Reel(s)...")
+                    await processBatchQueue(destinationLabel: "Auto-Detect", poller: poller)
+                }
+            } else if trimmed.hasPrefix("@") {
+                await compileCreator(handle: trimmed, notifyChatId: msg.chat.id, poller: poller)
+            } else if let url = extractFirstURL(in: trimmed) {
+                customDestinations[url.absoluteString] = "Auto-Detect"
+                if !queue.contains(where: { $0.url == url }) {
+                    queue.append(QueuedReelItem(url: url, destination: .autoDetect))
+                    saveQueue()
+                    scheduleBackgroundProcessing()
+                }
+                log("Queued Reel (\(queue.count))")
+                await poller.sendQuickActionKeyboard(chatId: msg.chat.id, text: "Queued (\(queue.count)). Tap where to save & run:")
+            }
+        }
+    }
+
+    func processBatchQueue(destinationLabel: String = "Auto-Detect", poller: TelegramPoller? = nil) async {
+        guard !isProcessing, !queue.isEmpty else { return }
+        isProcessing = true
+
+        var bgTask: UIBackgroundTaskIdentifier = .invalid
+        bgTask = UIApplication.shared.beginBackgroundTask(withName: "ReelBatchProcess") {
+            UIApplication.shared.endBackgroundTask(bgTask)
+            bgTask = .invalid
+        }
+        defer {
+            isProcessing = false
+            if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
+        }
+
+        let items = queue
+        queue.removeAll()
+        saveQueue()
+
+        let processor = ReelMediaProcessor()
+        var savedCount = 0
+
+        for (index, item) in items.enumerated() {
+            if index > 0 {
+                log("Anti-rate-limit pause (8–16s)...")
+                await processor.paceBetweenRequests()
+            }
+            let itemDest = customDestinations.removeValue(forKey: item.url.absoluteString) ?? destinationLabel
+            log("Processing [\(index + 1)/\(items.count)] \(item.url.lastPathComponent) → \(itemDest)...")
+            do {
+                let media = try await processor.downloadAndExtract(from: item.url)
+                defer { processor.cleanupTempFile(at: media.tempVideoURL) }
+
+                let note = await inference.analyze(media: media, sourceURL: item.url, destination: item.destination)
+                let savedPath = try writer.write(
+                    note: note,
+                    destinationOverride: itemDest,
+                    visualNotesOverride: media.visualDescription,
+                    accountOverride: media.creatorHandle
+                )
+                savedCount += 1
+                log("Saved → \(savedPath)")
+            } catch {
+                log("Failed \(item.url.absoluteString): \(error.localizedDescription)")
+            }
+        }
+        await inference.unloadModel()
+
+        let activePoller = poller ?? (botToken.isEmpty ? nil : TelegramPoller(token: botToken))
+        if let activePoller, activeChatId != 0 {
+            await activePoller.sendMessage(
+                chatId: Int64(activeChatId),
+                text: "Done! Saved \(savedCount)/\(items.count) Reel(s) to \(destinationLabel) in Obsidian."
+            )
+        }
+    }
+
+    // MARK: - Authenticated Saved Reels Sync (Returns verified shortcodes for Bulk Unsave)
+
+    func syncAuthenticatedSavedReels(urls: [URL], cookieHeader: String, destination: String) async -> [String] {
+        guard !urls.isEmpty else { return [] }
+        isProcessing = true
+        defer { isProcessing = false }
+
+        let processor = ReelMediaProcessor()
+        var savedShortcodes: [String] = []
+
+        for (index, url) in urls.enumerated() {
+            if index > 0 {
+                log("Anti-rate-limit pause (8–16s)...")
+                await processor.paceBetweenRequests()
+            }
+            log("Saved Sync [\(index + 1)/\(urls.count)] \(url.lastPathComponent)...")
+            do {
+                let media = try await processor.downloadAndExtract(from: url, cookieHeader: cookieHeader)
+                defer { processor.cleanupTempFile(at: media.tempVideoURL) }
+
+                let note = await inference.analyze(media: media, sourceURL: url, destination: .autoDetect)
+                let savedPath = try writer.write(
+                    note: note,
+                    destinationOverride: destination,
+                    visualNotesOverride: media.visualDescription,
+                    accountOverride: media.creatorHandle
+                )
+                let code = url.pathComponents.last(where: { $0 != "/" && $0 != "reel" && $0 != "p" }) ?? url.lastPathComponent
+                savedShortcodes.append(code)
+                log("Saved → \(savedPath)")
+            } catch {
+                log("Skipped \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        await inference.unloadModel()
+        return savedShortcodes
+    }
+
+    // MARK: - Creator Username Batch Compiler
+
+    func compileCreator(handle: String, notifyChatId: Int64? = nil, poller: TelegramPoller? = nil) async {
+        let normalizedHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "https://www.instagram.com/", with: "")
+            .replacingOccurrences(of: "https://instagram.com/", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/@"))
+        let atHandle = "@\(normalizedHandle)"
+
+        let crawler = ProfileReelsCrawler()
+        let processor = ReelMediaProcessor()
+        log("Crawling Reels for \(atHandle)...")
+
+        do {
+            let urls = try await crawler.fetchRecentReelURLs(for: atHandle)
+            log("Found \(urls.count) Reels for \(atHandle).")
+            for (index, url) in urls.enumerated() {
+                if index > 0 {
+                    log("Anti-rate-limit pause (8–16s)...")
+                    await processor.paceBetweenRequests()
+                }
+                let media = try await processor.downloadAndExtract(from: url)
+                defer { processor.cleanupTempFile(at: media.tempVideoURL) }
+
+                let note = await inference.analyze(media: media, sourceURL: url, destination: .personB, forcedCreator: atHandle)
+                let savedPath = try writer.write(
+                    note: note,
+                    destinationOverride: atHandle,
+                    visualNotesOverride: media.visualDescription,
+                    accountOverride: atHandle
+                )
+                log("[\(index + 1)/\(urls.count)] Saved → \(savedPath)")
+            }
+            await inference.unloadModel()
+            log("Completed Creator Textbook: Reel-Textbook-\(normalizedHandle)")
+            if let chatId = notifyChatId, let poller {
+                await poller.sendMessage(chatId: chatId, text: "Finished compiling \(urls.count) Reels into Reel-Textbook-\(normalizedHandle)/")
+            }
+        } catch {
+            log("Creator crawl failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func extractFirstURL(in text: String) -> URL? {
+        let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+        let range = NSRange(text.startIndex..., in: text)
+        return detector?.firstMatch(in: text, range: range)?.url
+    }
+}
+
+struct SaveReelIntent: AppIntent {
+    static var title: LocalizedStringResource = "Save Reel to Obsidian"
+    static var openAppWhenRun: Bool = false
+
+    @Parameter(title: "Reel URL")
+    var reelURL: String
+
+    @Parameter(title: "Textbook Name (blank = Auto-Detect, or type 'test')", default: "Auto-Detect")
+    var destination: String
+
+    @MainActor
+    func perform() async throws -> some IntentResult & ProvidesDialog {
+        let chosen = destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Auto-Detect" : destination
+        var components = URLComponents(string: "reeltextbook://save")!
+        components.queryItems = [
+            URLQueryItem(name: "url", value: reelURL),
+            URLQueryItem(name: "dest", value: chosen)
+        ]
+        if let url = components.url {
+            await ReelTextbookApp.sharedViewModel.handleIncomingURL(url)
+        }
+        return .result(dialog: "Saved Reel to \(chosen) in Obsidian.")
+    }
+}
+
+struct SyncTelegramReelsIntent: AppIntent {
+    static var title: LocalizedStringResource = "Sync Telegram Reels to Obsidian"
+    static var openAppWhenRun: Bool = false
+
+    @MainActor
+    func perform() async throws -> some IntentResult {
+        await ReelTextbookApp.sharedViewModel.startAutoListener(singleBurst: true)
+        return .result()
+    }
+}
+
+@main
+struct ReelTextbookApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @MainActor static let sharedViewModel = PipelineViewModel()
+    @StateObject private var vm = ReelTextbookApp.sharedViewModel
+    @Environment(\.scenePhase) private var scenePhase
+
+    var body: some Scene {
+        WindowGroup {
+            NavigationStack {
+                Form {
+                    Section("1. Obsidian Vault Folder") {
+                        HStack {
+                            Text("Linked Folder")
+                            Spacer()
+                            Text(vm.linkedVaultName)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button("Link Obsidian Vault Folder") {
+                            vm.showFolderPicker = true
+                        }
+                    }
+
+                    Section("2. Local Vision Model (SmolVLM2-2.2B Q4_K_M)") {
+                        HStack {
+                            Circle()
+                                .fill(vm.smolVLMReady ? Color.green : Color.orange)
+                                .frame(width: 10, height: 10)
+                            Text(vm.smolVLMReady ? "SmolVLM2-2.2B Ready (On-Device Metal)" : "Weights Not Downloaded (~1.7 GB)")
+                                .foregroundStyle(.secondary)
+                        }
+                        if !vm.smolVLMReady {
+                            Button(vm.isDownloadingModel ? "Downloading GGUF Weights..." : "Download SmolVLM2-2.2B Weights") {
+                                Task { await vm.downloadSmolVLM2() }
+                            }
+                            .disabled(vm.isDownloadingModel)
+                        }
+                    }
+
+                    Section("3. Sync & Unsave My Saved Reels") {
+                        Button("Open Instagram Saved Reels Grid") {
+                            vm.showSavedBrowserSheet = true
+                        }
+                        .disabled(vm.isProcessing)
+                    }
+
+                    Section("4. Compile Full Creator Textbook") {
+                        TextField("Enter creator username (e.g. @username)", text: $vm.creatorHandleInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Fetch & Compile All Creator Posts") {
+                            let handle = vm.creatorHandleInput
+                            Task { await vm.compileCreator(handle: handle) }
+                        }
+                        .disabled(vm.isProcessing || vm.creatorHandleInput.isEmpty)
+                    }
+
+                    Section("5. Live Queue & Optional Telegram Bot") {
+                        SecureField("Optional @BotFather Token", text: $vm.botToken)
+                        HStack {
+                            Circle()
+                                .fill(vm.isListening ? Color.green : Color.orange)
+                                .frame(width: 10, height: 10)
+                            Text(vm.isProcessing ? "Processing Reels..." : "\(vm.queue.count) queued")
+                                .foregroundStyle(.secondary)
+                        }
+                        if !vm.queue.isEmpty {
+                            Button("Process Queue Now (\(vm.queue.count))") {
+                                Task { await vm.processBatchQueue() }
+                            }
+                            .disabled(vm.isProcessing)
+                        }
+                    }
+
+                    Section("Activity Log") {
+                        ForEach(vm.statusLog, id: \.self) { entry in
+                            Text(entry)
+                                .font(.caption)
+                                .monospaced()
+                        }
+                    }
+                }
+                .navigationTitle("ReelTextbook")
+                .onOpenURL { url in
+                    Task { await vm.handleIncomingURL(url) }
+                }
+                .onChange(of: scenePhase) { _, newPhase in
+                    if newPhase == .background {
+                        vm.scheduleBackgroundProcessing()
+                    }
+                }
+                .task(id: "\(vm.botToken)-\(scenePhase == .active)") {
+                    if scenePhase == .active, !vm.botToken.isEmpty {
+                        await vm.startAutoListener(singleBurst: false)
+                    }
+                }
+                .sheet(isPresented: $vm.showSavedBrowserSheet) {
+                    SavedReelsSyncSheet(vm: vm)
+                }
+                .fileImporter(
+                    isPresented: $vm.showFolderPicker,
+                    allowedContentTypes: [.folder],
+                    allowsMultipleSelection: false
+                ) { result in
+                    vm.handleFolderSelection(result)
                 }
             }
         }
-    }
-
-    private func extractKeyframes(from videoURL: URL, count: Int, maxWidth: CGFloat) async -> [UIImage] {
-        let asset = AVURLAsset(url: videoURL)
-        guard let duration = try? await asset.load(.duration), duration.seconds > 0 else { return [] }
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: maxWidth, height: maxWidth * 2)
-
-        var images: [UIImage] = []
-        for i in 0..<count {
-            let fraction = Double(i + 1) / Double(count + 1)
-            let time = CMTime(seconds: duration.seconds * fraction, preferredTimescale: 600)
-            if let cgImage = try? await generator.image(at: time).image {
-                images.append(downscale(UIImage(cgImage: cgImage), maxWidth: maxWidth))
-            }
-        }
-        return images
-    }
-
-    private func downscale(_ image: UIImage, maxWidth: CGFloat) -> UIImage {
-        let size = image.size
-        guard size.width > maxWidth, size.width > 0 else { return image }
-        let scale = maxWidth / size.width
-        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
-        return renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
-        }
-    }
-
-    private func extractMetaContent(in html: String, property: String) -> String? {
-        let pattern = #"<meta[^>]+property=["']\#(property)["'][^>]+content=["']([^"']+)["']"#
-        return extractRegexFirstMatch(in: html, pattern: pattern, group: 1)
-    }
-
-    private func extractHandle(from text: String) -> String? {
-        extractRegexFirstMatch(in: text, pattern: #"@[A-Za-z0-9._]+"#)
-    }
-
-    private func extractRegexFirstMatch(in text: String, pattern: String, group: Int = 0) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              match.numberOfRanges > group,
-              let swiftRange = Range(match.range(at: group), in: text) else { return nil }
-        return String(text[swiftRange])
     }
 }

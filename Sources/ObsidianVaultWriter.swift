@@ -137,8 +137,25 @@ final class ObsidianVaultWriter {
         }.joined(separator: "\n")
     }
 
+    @discardableResult
+    func write(
+        media: ExtractedReelMedia,
+        synthesis: ReelSynthesis? = nil,
+        destination: String = "Auto-Detect",
+        rebuildIndexesAfter: Bool = true
+    ) throws -> String {
+        try writeEntry(
+            media: media,
+            synthesis: synthesis,
+            destination: destination,
+            rebuildIndexesAfter: rebuildIndexesAfter
+        )
+    }
+
+    @discardableResult
     func writeEntry(
         media: ExtractedReelMedia,
+        synthesis: ReelSynthesis? = nil,
         destination: String = "Auto-Detect",
         rebuildIndexesAfter: Bool = true
     ) throws -> String {
@@ -159,7 +176,9 @@ final class ObsidianVaultWriter {
 
         let existingStructure = scanExistingStructure(chaptersDir: chaptersDir)
         let parsed = parseAndStripVLMHeaders(from: media.visualDescription)
-        let title = deriveTitle(caption: media.caption, transcript: media.transcript, visuals: parsed.cleanVisuals, shortcode: media.shortcode)
+        let title = synthesis?.title.isEmpty == false
+            ? synthesis!.title
+            : deriveTitle(caption: media.caption, transcript: media.transcript, visuals: parsed.cleanVisuals, shortcode: media.shortcode)
 
         let assignments = classifyOrCreateCategoryAndSubcategory(
             title: title,
@@ -180,6 +199,7 @@ final class ObsidianVaultWriter {
 
         let markdown = renderEntryMarkdown(
             media: media,
+            synthesis: synthesis,
             cleanVisuals: parsed.cleanVisuals,
             title: title,
             dateStamp: dateStamp,
@@ -227,7 +247,7 @@ final class ObsidianVaultWriter {
         var parsedSub: String?
         var bodyLines: [String] = []
 
-        for line in rawVisuals.components(separatedBy: .newlines) {
+        for line in rawVisuals.components(separatedBy: CharacterSet.newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.uppercased().hasPrefix("CATEGORY:") {
                 parsedCat = String(trimmed.dropFirst(9)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -265,7 +285,6 @@ final class ObsidianVaultWriter {
         let parsed = parseAndStripVLMHeaders(from: visuals)
         let fullContent = "\(title) \(caption) \(transcript) \(parsed.cleanVisuals)"
 
-        // Gate 1 & 2: Primary-subject classification from SmolVLM2 verified with NLEmbedding
         if let rawCat = parsed.category, !rawCat.isEmpty,
            let rawSub = parsed.subcategory, !rawSub.isEmpty {
             let cleanCatLabel = stripNumberPrefix(slugify(rawCat))
@@ -298,7 +317,6 @@ final class ObsidianVaultWriter {
             }
         }
 
-        // Strict Fallback: require >= 2 whole-word domain hits (never substring contains)
         var bestMatch: (chapter: String, subcategory: String, score: Int)?
         for seed in Self.seedChapters {
             for sub in seed.subcategories {
@@ -312,7 +330,6 @@ final class ObsidianVaultWriter {
             return [(bestMatch.chapter, bestMatch.subcategory)]
         }
 
-        // Semantic embedding match against existing chapters
         if let embedder = NLEmbedding.sentenceEmbedding(for: .english), !existingStructure.isEmpty {
             let sample = String(fullContent.prefix(400))
             var bestSemantic: (cat: String, sub: String, dist: Double)?
@@ -330,7 +347,6 @@ final class ObsidianVaultWriter {
             }
         }
 
-        // Synthesize a clean new chapter from noun phrases when content is a brand-new domain
         let synthesized = synthesizeTopicLabel(from: fullContent)
         let nextNum = nextCategoryNumber(existingCategories: Array(existingStructure.keys))
         let numberedCat = String(format: "%02d - %@", nextNum, synthesized.category)
@@ -338,12 +354,18 @@ final class ObsidianVaultWriter {
     }
 
     private func synthesizeTopicLabel(from text: String) -> (category: String, subcategory: String) {
+        let sample = String(text.prefix(600))
         let tagger = NLTagger(tagSchemes: [.lexicalClass])
-        tagger.string = String(text.prefix(600))
+        tagger.string = sample
         var counts: [String: Int] = [:]
-        tagger.enumerateTags(in: tagger.string.startIndex..<tagger.string.endIndex, unit: .word, scheme: .lexicalClass, options: [.omitPunctuation, .omitWhitespace]) { tag, range in
+        tagger.enumerateTags(
+            in: sample.startIndex..<sample.endIndex,
+            unit: .word,
+            scheme: .lexicalClass,
+            options: [.omitPunctuation, .omitWhitespace]
+        ) { tag, range in
             if tag == .noun {
-                let word = String(tagger.string[range]).capitalized
+                let word = String(sample[range]).capitalized
                 if word.count >= 4 {
                     counts[word, default: 0] += 1
                 }
@@ -361,6 +383,7 @@ final class ObsidianVaultWriter {
 
     private func renderEntryMarkdown(
         media: ExtractedReelMedia,
+        synthesis: ReelSynthesis?,
         cleanVisuals: String,
         title: String,
         dateStamp: String,
@@ -373,7 +396,9 @@ final class ObsidianVaultWriter {
             return "[[\(vaultPrefix)/Chapters/\(catSlug)/\(subSlug)|\(subcat)]]"
         }.joined(separator: ", ")
 
-        let bullets = extractTakeawayBullets(caption: media.caption, transcript: media.transcript, visuals: cleanVisuals)
+        let bullets = (synthesis?.keyTakeaways.isEmpty == false)
+            ? synthesis!.keyTakeaways
+            : extractTakeawayBullets(caption: media.caption, transcript: media.transcript, visuals: cleanVisuals)
         let escapedTitle = title.replacingOccurrences(of: "\"", with: "'")
 
         return """
@@ -499,7 +524,7 @@ final class ObsidianVaultWriter {
         var dateSaved = ""
         var assignments: [(String, String)] = []
 
-        for line in content.components(separatedBy: .newlines) {
+        for line in content.components(separatedBy: CharacterSet.newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.hasPrefix("title:") {
                 title = trimmed.dropFirst(6).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))

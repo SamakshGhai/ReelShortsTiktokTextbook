@@ -9,6 +9,7 @@ struct ExtractedReelMedia {
     let caption: String
     let creatorHandle: String?
     let keyframes: [UIImage]
+    let visualDescription: String
 }
 
 final class ReelMediaProcessor {
@@ -23,14 +24,14 @@ final class ReelMediaProcessor {
         try? await Task.sleep(nanoseconds: UInt64(jitterSeconds * 1_000_000_000))
     }
 
-    func downloadAndExtract(from reelURL: URL) async throws -> ExtractedReelMedia {
-        // 1. Try public /embed/ endpoint first (avoids login walls without cookies)
+    func downloadAndExtract(from reelURL: URL, cookieHeader: String? = nil) async throws -> ExtractedReelMedia {
+        // 1. Try public /embed/ endpoint first
         let embedURL = makeEmbedURL(from: reelURL)
-        var html = (try? await fetchHTML(from: embedURL)) ?? ""
+        var html = (try? await fetchHTML(from: embedURL, cookieHeader: cookieHeader)) ?? ""
 
-        // 2. Fallback to standard Reel URL immediately (only pace between multi-Reel batches)
+        // 2. Fallback to standard Reel URL (with authenticated cookies if provided)
         if extractVideoURL(from: html) == nil {
-            html = (try? await fetchHTML(from: reelURL)) ?? html
+            html = (try? await fetchHTML(from: reelURL, cookieHeader: cookieHeader)) ?? html
         }
 
         let caption = extractMetaContent(in: html, property: "og:description")
@@ -47,6 +48,7 @@ final class ReelMediaProcessor {
 
         var transcript = ""
         var frames: [UIImage] = []
+        var visualDescription = ""
 
         if let videoURLString, let directVideoURL = URL(string: videoURLString) {
             let downloadedTemp = try await BackgroundDownloadManager.shared.downloadFile(from: directVideoURL)
@@ -54,7 +56,8 @@ final class ReelMediaProcessor {
             try FileManager.default.moveItem(at: downloadedTemp, to: tempFile)
 
             transcript = (try? await transcribeAudio(from: tempFile)) ?? ""
-            frames = await extractKeyframes(from: tempFile, count: 4)
+            frames = await extractKeyframes(from: tempFile, count: 4, maxWidth: 768)
+            visualDescription = await SmolVLM2Engine.shared.describeKeyframes(frames)
         } else {
             FileManager.default.createFile(atPath: tempFile.path, contents: Data())
         }
@@ -64,7 +67,8 @@ final class ReelMediaProcessor {
             transcript: transcript,
             caption: caption,
             creatorHandle: handle,
-            keyframes: frames
+            keyframes: frames,
+            visualDescription: visualDescription
         )
     }
 
@@ -72,11 +76,14 @@ final class ReelMediaProcessor {
         try? FileManager.default.removeItem(at: url)
     }
 
-    private func fetchHTML(from url: URL) async throws -> String {
+    private func fetchHTML(from url: URL, cookieHeader: String?) async throws -> String {
         var request = URLRequest(url: url)
         request.setValue(userAgents.randomElement() ?? userAgents[0], forHTTPHeaderField: "User-Agent")
         request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+        if let cookieHeader, !cookieHeader.isEmpty {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         let (data, _) = try await URLSession.shared.data(for: request)
         return String(data: data, encoding: .utf8) ?? ""
     }
@@ -124,21 +131,33 @@ final class ReelMediaProcessor {
         }
     }
 
-    private func extractKeyframes(from videoURL: URL, count: Int) async -> [UIImage] {
+    private func extractKeyframes(from videoURL: URL, count: Int, maxWidth: CGFloat) async -> [UIImage] {
         let asset = AVURLAsset(url: videoURL)
         guard let duration = try? await asset.load(.duration), duration.seconds > 0 else { return [] }
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxWidth, height: maxWidth * 2)
 
         var images: [UIImage] = []
         for i in 0..<count {
             let fraction = Double(i + 1) / Double(count + 1)
             let time = CMTime(seconds: duration.seconds * fraction, preferredTimescale: 600)
             if let cgImage = try? await generator.image(at: time).image {
-                images.append(UIImage(cgImage: cgImage))
+                images.append(downscale(UIImage(cgImage: cgImage), maxWidth: maxWidth))
             }
         }
         return images
+    }
+
+    private func downscale(_ image: UIImage, maxWidth: CGFloat) -> UIImage {
+        let size = image.size
+        guard size.width > maxWidth, size.width > 0 else { return image }
+        let scale = maxWidth / size.width
+        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
+        let renderer = UIGraphicsImageRenderer(size: targetSize)
+        return renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
     }
 
     private func extractMetaContent(in html: String, property: String) -> String? {

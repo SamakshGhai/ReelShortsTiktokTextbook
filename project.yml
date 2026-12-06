@@ -3,12 +3,18 @@ options:
   bundleIdPrefix: com.stormextinct
   deploymentTarget:
     iOS: "18.0"
+packages:
+  LlamaSwift:
+    url: https://github.com/mattt/llama.swift
+    from: "3.0.0"
 targets:
   ReelTextbook:
     type: application
     platform: iOS
     sources:
       - Sources
+    dependencies:
+      - package: LlamaSwift
     info:
       path: Info.plist
       properties:

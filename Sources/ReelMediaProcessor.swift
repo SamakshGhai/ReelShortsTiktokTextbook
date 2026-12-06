@@ -10,6 +10,10 @@ struct ExtractedReelMedia {
     let permalink: String
     let transcript: String
     let visualDescription: String
+    let keyframes: [UIImage]
+    let tempVideoURL: URL?
+
+    var creatorHandle: String { author }
 }
 
 enum ReelProcessorError: LocalizedError {
@@ -34,6 +38,16 @@ enum ReelProcessorError: LocalizedError {
 
 final class ReelMediaProcessor {
 
+    func paceBetweenRequests() async {
+        let jitterNs = UInt64.random(in: 1_200_000_000...2_500_000_000)
+        try? await Task.sleep(nanoseconds: jitterNs)
+    }
+
+    func cleanupTempFile(at url: URL?) {
+        guard let url else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
     func extractShortcode(from urlString: String) -> String? {
         let patterns = [
             #"(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)"#
@@ -46,6 +60,20 @@ final class ReelMediaProcessor {
             }
         }
         return nil
+    }
+
+    func downloadAndExtract(
+        from urlString: String,
+        cookieHeader: String? = nil,
+        prefetchedCaption: String = "",
+        prefetchedAuthor: String = ""
+    ) async throws -> ExtractedReelMedia {
+        try await processReel(
+            urlString: urlString,
+            cookieHeader: cookieHeader,
+            prefetchedCaption: prefetchedCaption,
+            prefetchedAuthor: prefetchedAuthor
+        )
     }
 
     func processReel(
@@ -68,6 +96,8 @@ final class ReelMediaProcessor {
 
         var transcript = ""
         var visualDescription = ""
+        var frames: [UIImage] = []
+        var savedTempURL: URL?
 
         if let videoURL = meta.videoURL {
             let (tempFile, _) = try await URLSession.shared.download(from: videoURL)
@@ -76,10 +106,10 @@ final class ReelMediaProcessor {
             let mp4URL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("\(shortcode)_\(UUID().uuidString).mp4")
             try FileManager.default.moveItem(at: tempFile, to: mp4URL)
-            defer { try? FileManager.default.removeItem(at: mp4URL) }
+            savedTempURL = mp4URL
 
             transcript = (try? await transcribeAudio(from: mp4URL)) ?? ""
-            let frames = await extractKeyframes(from: mp4URL, count: 4, maxWidth: 768)
+            frames = await extractKeyframes(from: mp4URL, count: 4, maxWidth: 768)
             let taxonomy = ObsidianVaultWriter().existingTaxonomyPromptString()
             visualDescription = await SmolVLM2Engine.shared.describeKeyframes(
                 frames,
@@ -97,7 +127,9 @@ final class ReelMediaProcessor {
             caption: meta.caption,
             permalink: cleanPermalink,
             transcript: transcript,
-            visualDescription: visualDescription
+            visualDescription: visualDescription,
+            keyframes: frames,
+            tempVideoURL: savedTempURL
         )
     }
 

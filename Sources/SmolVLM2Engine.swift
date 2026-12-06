@@ -36,6 +36,10 @@ final class SmolVLM2Engine: @unchecked Sendable {
         return modelSize > 500_000_000 && projSize > 100_000_000
     }
 
+    func downloadModels(progressHandler: @escaping @Sendable (String) -> Void) async throws {
+        try await downloadWeights(progressHandler: progressHandler)
+    }
+
     func downloadWeights(progressHandler: @escaping @Sendable (String) -> Void) async throws {
         if !FileManager.default.fileExists(atPath: modelFileURL.path) {
             progressHandler("Downloading SmolVLM2-2.2B Q4_K_M (~1.11 GB)...")
@@ -179,6 +183,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
         let tokenizeStatus: Int32 = prompt.withCString { cPrompt in
             var textInput = mtmd_input_text(
                 text: cPrompt,
+                text_len: strlen(cPrompt),
                 add_special: true,
                 parse_special: true
             )

@@ -5,7 +5,6 @@ final class ObsidianVaultWriter {
     static let defaultTextbookName = "Reel-Textbook"
     private let bookmarkKey = "obsidian_vault_bookmark"
 
-    // Starter seed categories (expanded automatically whenever a Reel introduces a new domain)
     private static let seedChapters: [(chapter: String, signals: [String])] = [
         ("01 - AI Models & Foundation Labs", ["llm", "gpt", "claude", "gemini", "deepseek", "qwen", "llama", "mistral", "grok", "reasoning", "fine-tune", "lora", "gguf", "quantization", "benchmark", "vlm", "multimodal", "openai", "anthropic"]),
         ("02 - AI Harnesses, Agents & Coding", ["claude code", "codex", "aider", "cline", "cursor", "windsurf", "agent", "multi-agent", "langgraph", "crewai", "mcp", "model context protocol", "rag", "vector", "embedding", "memory", "vibe coding", "ide", "copilot"]),
@@ -77,7 +76,12 @@ final class ObsidianVaultWriter {
     // MARK: - Note Writing API
 
     @discardableResult
-    func write(note: AnalyzedReelNote) throws -> String {
+    func write(
+        note: AnalyzedReelNote,
+        destinationOverride: String? = nil,
+        visualNotesOverride: String? = nil,
+        accountOverride: String? = nil
+    ) throws -> String {
         guard let vaultURL = resolveVaultURL() else {
             throw NSError(
                 domain: "ObsidianVaultWriter",
@@ -87,15 +91,25 @@ final class ObsidianVaultWriter {
         }
 
         let fields = extractFields(from: note)
+        let resolvedDest = (destinationOverride?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? destinationOverride!
+            : note.destination.rawValue
+        let resolvedVisuals = (visualNotesOverride?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? visualNotesOverride!
+            : fields.visuals
+        let resolvedAccount = (accountOverride?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? accountOverride!
+            : fields.account
+
         return try saveReel(
             vaultURL: vaultURL,
             shortcode: fields.shortcode,
             reelURL: fields.url,
             caption: fields.caption,
             transcript: fields.transcript,
-            visualNotes: fields.visuals,
-            destination: note.destination.rawValue,
-            account: fields.account
+            visualNotes: resolvedVisuals,
+            destination: resolvedDest,
+            account: resolvedAccount
         )
     }
 
@@ -160,7 +174,7 @@ final class ObsidianVaultWriter {
         try fm.createDirectory(at: chaptersDir, withIntermediateDirectories: true)
 
         let cleanCode = extractShortcode(from: shortcode.isEmpty ? reelURL : shortcode)
-        let rawHead = !transcript.isEmpty ? transcript : (!caption.isEmpty ? caption : (!visualNotes.isEmpty ? visualNotes : cleanCode))
+        let rawHead = !transcript.isEmpty ? transcript : (!visualNotes.isEmpty ? visualNotes : (!caption.isEmpty ? caption : cleanCode))
         let firstSentence = rawHead.components(separatedBy: ".").first?
             .components(separatedBy: .newlines).first?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? cleanCode
@@ -195,6 +209,23 @@ final class ObsidianVaultWriter {
         return "\(textbookPrefix)/Chapters/\(primary?.cat ?? "General")/\(primary?.subcat ?? "General Insights")"
     }
 
+    // MARK: - Textbook Folder Routing
+
+    private func resolveTextbookPrefix(destination: String) -> String {
+        let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty
+            || trimmed.caseInsensitiveCompare("Auto-Detect") == .orderedSame
+            || trimmed.caseInsensitiveCompare("My Saves") == .orderedSame {
+            return Self.defaultTextbookName
+        }
+        // Typing "test" creates PrimeAgentMemory/test/ directly; "@username" creates Reel-Textbook-username
+        if trimmed.hasPrefix("@") {
+            let cleanUser = slugify(String(trimmed.dropFirst()))
+            return "\(Self.defaultTextbookName)-\(cleanUser)"
+        }
+        return slugify(trimmed)
+    }
+
     // MARK: - Dynamic Category + Subcategory Recognition
 
     private func loadExistingStructure(chaptersDir: URL) -> [String: [String]] {
@@ -224,11 +255,11 @@ final class ObsidianVaultWriter {
         visuals: String,
         existingStructure: [String: [String]]
     ) -> [(cat: String, subcat: String)] {
-        let combinedText = [headline, caption, transcript, String(visuals.prefix(800))].joined(separator: "\n")
+        let combinedText = [headline, caption, transcript, String(visuals.prefix(900))].joined(separator: "\n")
         let lowerBlob = combinedText.lowercased()
         let extractedTopics = extractTopicsWithNLP(from: combinedText)
 
-        // Step 1: Check if an existing Subcategory in the vault already matches this Reel
+        // Step 1: Check if an existing Subcategory in this textbook already fits
         var bestSubMatch: (score: Int, cat: String, subcat: String)?
         for (cat, subcats) in existingStructure {
             for subcat in subcats {
@@ -245,7 +276,6 @@ final class ObsidianVaultWriter {
         // Step 2: Match against existing Category folders OR starter seed Categories
         var bestCatMatch: (score: Int, cat: String)?
 
-        // 2a. Score existing category folders on disk (including previously auto-created ones)
         for existingCat in existingStructure.keys {
             let cleanLabel = stripNumberPrefix(existingCat)
             let score = scoreLabelMatch(label: cleanLabel, blob: lowerBlob, extractedTopics: extractedTopics)
@@ -254,7 +284,6 @@ final class ObsidianVaultWriter {
             }
         }
 
-        // 2b. Score starter seed categories
         for seed in Self.seedChapters {
             var hits = 0
             for sig in seed.signals {
@@ -468,16 +497,6 @@ final class ObsidianVaultWriter {
         return trimmed == trimmed.lowercased() ? trimmed.capitalized : trimmed
     }
 
-    // MARK: - Helpers
-
-    private func resolveTextbookPrefix(destination: String) -> String {
-        let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty || trimmed.caseInsensitiveCompare("Auto-Detect") == .orderedSame || trimmed.caseInsensitiveCompare("My Saves") == .orderedSame {
-            return Self.defaultTextbookName
-        }
-        return "\(Self.defaultTextbookName)-\(slugify(trimmed))"
-    }
-
     private func extractShortcode(from input: String) -> String {
         if let regex = try? NSRegularExpression(pattern: #"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)"#),
            let match = regex.firstMatch(in: input, range: NSRange(input.startIndex..., in: input)),
@@ -533,10 +552,10 @@ final class ObsidianVaultWriter {
             "- **DM / Comment Trigger:** `\(entry.trigger)`",
             "- **Indexed In:** \(breadcrumbs)",
             "",
-            "## Spoken Transcript (Whisper)",
+            "## Spoken Transcript (Speech)",
             entry.transcript.isEmpty ? "_No transcript extracted._" : entry.transcript,
             "",
-            "## On-Screen Visuals & UI (Vision OCR)",
+            "## On-Screen Visuals & Scene Analysis (SmolVLM2-2.2B)",
             entry.visuals.isEmpty ? "_No visual description extracted._" : entry.visuals,
             ""
         ].joined(separator: "\n")
@@ -578,7 +597,7 @@ final class ObsidianVaultWriter {
         }
 
         var masterLines: [String] = [
-            "# Mobile Saved Reels & Carousels — Multi-Indexed Textbook",
+            "# \(vaultPrefix) — Multi-Indexed Textbook",
             "",
             "> **Total Unique Entries:** `\(allEntries.count)` | **Multi-Indexed Cross-References:** `\(multiPlacedCount)` entries span multiple chapters.",
             "",
@@ -645,7 +664,7 @@ final class ObsidianVaultWriter {
                     if !alsoIn.isEmpty {
                         subLines.append("- **Cross-Indexed In:** \(alsoIn.joined(separator: " | "))")
                     }
-                    let rawSnippet = (!e.transcript.isEmpty && !e.transcript.hasPrefix("_No ")) ? e.transcript : e.visuals
+                    let rawSnippet = (!e.visuals.isEmpty && !e.visuals.hasPrefix("_No ")) ? e.visuals : e.transcript
                     let cleanSnippet = rawSnippet.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
                     if !cleanSnippet.isEmpty && !cleanSnippet.hasPrefix("_No ") {
                         let clipped = cleanSnippet.count > 320 ? String(cleanSnippet.prefix(317)) + "..." : cleanSnippet
@@ -708,8 +727,8 @@ final class ObsidianVaultWriter {
         let trigger = firstMatch(#"^trigger:\s*"?([^"\n]+)"?$"#) ?? "None mentioned"
         let headline = firstMatch(#"^#\s+(.+)$"#) ?? code
 
-        let transcript = extractSection(title: "## Spoken Transcript (Whisper)", from: markdown)
-        let visuals = extractSection(title: "## On-Screen Visuals & UI (Vision OCR)", from: markdown)
+        let transcript = extractSection(title: "## Spoken Transcript (Speech)", from: markdown)
+        let visuals = extractSection(title: "## On-Screen Visuals & Scene Analysis (SmolVLM2-2.2B)", from: markdown)
 
         let savedCats = extractWikiLabels(fromLinePrefix: "categories:", in: markdown)
         let savedSubs = extractWikiLabels(fromLinePrefix: "subcategories:", in: markdown)

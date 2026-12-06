@@ -85,16 +85,55 @@ final class ObsidianVaultWriter {
                 userInfo: [NSLocalizedDescriptionKey: "Obsidian vault folder is not linked."]
             )
         }
+
+        let fields = extractFields(from: note)
         return try saveReel(
             vaultURL: vaultURL,
-            shortcode: note.shortcode,
-            reelURL: note.url,
-            caption: note.caption,
-            transcript: note.transcript,
-            visualNotes: note.visualNotes,
-            destination: note.destination,
-            account: note.account
+            shortcode: fields.shortcode,
+            reelURL: fields.url,
+            caption: fields.caption,
+            transcript: fields.transcript,
+            visualNotes: fields.visuals,
+            destination: note.destination.rawValue,
+            account: fields.account
         )
+    }
+
+    private func extractFields(from note: AnalyzedReelNote) -> (
+        shortcode: String,
+        url: String,
+        caption: String,
+        transcript: String,
+        visuals: String,
+        account: String
+    ) {
+        var map: [String: String] = [:]
+        for child in Mirror(reflecting: note).children {
+            guard let label = child.label?.lowercased() else { continue }
+            if let str = child.value as? String {
+                map[label] = str
+            } else if let urlVal = child.value as? URL {
+                map[label] = urlVal.absoluteString
+            }
+        }
+
+        func firstValue(_ keys: [String], fallback: String = "") -> String {
+            for k in keys {
+                if let val = map[k], !val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return val
+                }
+            }
+            return fallback
+        }
+
+        let url = firstValue(["url", "reelurl", "sourceurl", "posturl", "link"])
+        let shortcode = firstValue(["shortcode", "code", "id"], fallback: extractShortcode(from: url))
+        let caption = firstValue(["caption", "description", "postcaption", "title"])
+        let transcript = firstValue(["transcript", "spokentranscript", "audiotranscript", "speech"])
+        let visuals = firstValue(["visualnotes", "ocrtext", "visuals", "onscreentext", "summary", "notes"])
+        let account = firstValue(["account", "username", "author", "handle"], fallback: "ios-shortcut")
+
+        return (shortcode, url, caption, transcript, visuals, account)
     }
 
     @discardableResult
@@ -241,7 +280,6 @@ final class ObsidianVaultWriter {
             )
             return [(catMatch.cat, newSub)]
         } else {
-            // Nothing in existing or seed categories fits -> create a brand-new numbered Category + Subcategory
             let (newCategoryTitle, newSubcategoryTitle) = synthesizeNewCategoryAndSubcategory(
                 topics: extractedTopics,
                 headline: headline,
@@ -259,11 +297,9 @@ final class ObsidianVaultWriter {
         let nextNum = nextCategoryNumber(existingCategories: existingCategories)
         let prefix = String(format: "%02d - ", nextNum)
 
-        // Broaden the top topic using NLEmbedding neighbor / umbrella term if available, or use top topic
         let primaryTopic = topics.first(where: { $0.count >= 3 }) ?? fallbackTopicFromHeadline(headline)
         let broadDomain = inferBroadDomainName(for: primaryTopic) ?? slugify(primaryTopic)
 
-        // Pick a second distinct topic for the subcategory so Chapter != Subchapter
         let secondaryTopic = topics.first(where: {
             $0.lowercased() != broadDomain.lowercased() && !$0.lowercased().contains(broadDomain.lowercased())
         })

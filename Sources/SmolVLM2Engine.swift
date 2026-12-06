@@ -44,11 +44,11 @@ actor SmolVLM2Engine {
         progress("SmolVLM2-2.2B ready on-device.")
     }
 
-    /// Processes keyframes in chunks of 2 (matching PC pipeline) and releases weights immediately afterward
+    /// Processes keyframes in chunks of 2 and releases weights immediately afterward
     func describeKeyframes(_ images: [UIImage]) async -> String {
         guard !images.isEmpty else { return "" }
         guard isModelReady() else {
-            return "_SmolVLM2-2.2B weights not downloaded yet — tap 'Download SmolVLM2-2.2B' in the app._"
+            return "_SmolVLM2-2.2B weights not downloaded yet — tap 'Download SmolVLM2-2.2B Weights' in the app._"
         }
 
         #if canImport(LlamaSwift)
@@ -73,16 +73,12 @@ actor SmolVLM2Engine {
         llama_backend_init()
         defer { llama_backend_free() }
 
-        // 1. Load model with OS mmap (no mlock) so iOS streams weights and drops RAM to 0 MB after call
         var mparams = llama_model_default_params()
-        mparams.use_mmap = true
-        mparams.use_mlock = false
         mparams.n_gpu_layers = 99
 
         guard let model = llama_model_load_from_file(modelPath.path, mparams) else { return nil }
         defer { llama_model_free(model) }
 
-        // 2. Quantized KV cache (-ctk q8_0 -ctv q8_0) & 2048 context window matching PC optimization
         var cparams = llama_context_default_params()
         cparams.n_ctx = 2048
         cparams.n_batch = 512
@@ -103,7 +99,6 @@ actor SmolVLM2Engine {
         guard let mctx = mtmd_init_from_file(mmprojPath.path, model, mtmdParams) else { return nil }
         defer { mtmd_free(mctx) }
 
-        // 3. Convert UIImages to RGB bitmaps for mtmd
         var bitmaps: [OpaquePointer] = []
         defer { bitmaps.forEach { mtmd_bitmap_free($0) } }
 
@@ -130,7 +125,12 @@ actor SmolVLM2Engine {
 
         var constBitmaps: [OpaquePointer?] = bitmaps.map { Optional($0) }
         let tokStatus: Int32 = prompt.withCString { cPrompt in
-            var inputText = mtmd_input_text(text: cPrompt, add_special: true, parse_special: true)
+            var inputText = mtmd_input_text(
+                text: cPrompt,
+                text_len: strlen(cPrompt),
+                add_special: true,
+                parse_special: true
+            )
             return constBitmaps.withUnsafeMutableBufferPointer { buf in
                 mtmd_tokenize(mctx, chunks, &inputText, buf.baseAddress, bitmaps.count)
             }
@@ -150,7 +150,6 @@ actor SmolVLM2Engine {
         )
         guard evalStatus == 0 else { return nil }
 
-        // 4. Generate up to 420 tokens (matching PC -n 420 cap)
         let vocab = llama_model_get_vocab(model)
         let sparams = llama_sampler_chain_default_params()
         guard let sampler = llama_sampler_chain_init(sparams) else { return nil }

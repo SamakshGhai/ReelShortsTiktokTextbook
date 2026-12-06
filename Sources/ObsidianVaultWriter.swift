@@ -1,55 +1,40 @@
 import Foundation
+import NaturalLanguage
 
 final class ObsidianVaultWriter {
     static let defaultTextbookName = "Reel-Textbook"
     private let bookmarkKey = "obsidian_vault_bookmark"
 
-    private static let taxonomy: [(category: String, subcategories: [(name: String, patterns: [String])])] = [
-        ("01 - AI Models & Foundation Labs", [
-            ("LLMs & Reasoning", [#"\b(claude|gpt-?[45o]|o1|o3|gemini|deepseek|qwen|llama|mistral|grok|sonnet|opus|haiku|reasoning|chain[- ]of[- ]thought|context window)\b"#]),
-            ("Open-Weight & Fine-Tuning", [#"\b(open[- ]weight|open[- ]source model|hugging\s?face|fine[- ]tun|lora|qlora|distill|gguf|quantiz|safetensors|weights)\b"#]),
-            ("Benchmarks, Pricing & APIs", [#"\b(benchmark|eval|leaderboard|arena|token|api key|openrouter|groq|together ai|rate limit|latency|cost per million)\b"#]),
-            ("Multimodal & Vision Models", [#"\b(multimodal|vision model|vlm|ocr|document parsing|pdf to|image understanding|smolvlm|florence|colpali)\b"#])
-        ]),
-        ("02 - AI Harnesses, Agents & Coding", [
-            ("Claude Code & CLI Harnesses", [#"\b(claude code|codex cli|aider|cline|roo code|opencode|terminal agent|cli agent|harness|claude\.md|skills?\.md)\b"#]),
-            ("Autonomous Agents & Frameworks", [#"\b(ai agent|multi[- ]agent|agentic|langgraph|crewai|autogen|pydantic ai|swarm|subagent|orchestrat|devin|manus|openclaw)\b"#]),
-            ("MCP, Tool Use & Memory", [#"\b(mcp|model context protocol|function calling|tool use|rag|vector db|embedding|chromadb|pinecone|qdrant|graphrag|agent memory|mem0)\b"#]),
-            ("AI IDEs & Vibe Coding", [#"\b(cursor|windsurf|vibe cod|antigravity|replit|lovable|bolt\.new|v0\.dev|copilot|zed|ide)\b"#])
-        ]),
-        ("03 - AI Workflows & Automation", [
-            ("n8n, Make & Zapier Pipelines", [#"\b(n8n|make\.com|zapier|activepieces|workflow automation|webhook|trigger|node)\b"#]),
-            ("Prompt Engineering & Evals", [#"\b(system prompt|prompt engineer|xml tag|few[- ]shot|structured output|json schema|jailbreak|meta[- ]prompt)\b"#]),
-            ("Browser & OS Automation", [#"\b(playwright|puppeteer|selenium|browser[- ]use|computer use|stagehand|headless|scrape|automate browser|applescript|autohotkey)\b"#]),
-            ("Business & Lead-Gen Workflows", [#"\b(lead gen|cold email|outreach|crm|off[- ]market|real estate|client acquisition|apollo|clay\.com|enrich)\b"#])
-        ]),
-        ("04 - Generative Media & Content", [
-            ("AI Video Generation", [#"\b(sora|runway|kling|veo|wan\s?2|luma|hailuo|minimax|pika|hunyuan|image[- ]to[- ]video|text[- ]to[- ]video|lip[- ]sync|heygen)\b"#]),
-            ("Image Gen & ComfyUI", [#"\b(comfyui|flux|midjourney|stable diffusion|controlnet|inpaint|upscal|nano banana|gpt image|ideogram|recraft)\b"#]),
-            ("Voice, Audio & Music AI", [#"\b(elevenlabs|whisper|tts|text[- ]to[- ]speech|voice clon|suno|udio|kokoro|f5-tts|diarization|speech[- ]to[- ]text)\b"#]),
-            ("Viral Hooks & Content Systems", [#"\b(hook|viral|retention|faceless|carousel|content system|algorithm|b-roll|editing workflow|capcut)\b"#])
-        ]),
-        ("05 - Full-Stack, Data & SaaS", [
-            ("Frontend, UI & Design Systems", [#"\b(react|next\.js|tailwind|shadcn|three\.js|webgl|framer motion|css|ui/ux|design system|component|figma)\b"#]),
-            ("Backend, APIs & Databases", [#"\b(postgres|supabase|firebase|sqlite|redis|fastapi|node\.js|docker|kubernetes|graphql|rest api|serverless|cloudflare worker)\b"#]),
-            ("Scraping, Data & Analytics", [#"\b(web scrap|firecrawl|crawl4ai|apify|dataset|pandas|sql|duckdb|analytics|dashboard|etl)\b"#]),
-            ("SaaS Growth, Credits & Monetization", [#"\b(saas|startup credit|mvp|stripe|bootstrapped|mrr|arr|yc|y combinator|pricing tier|landing page|conversion)\b"#])
-        ]),
-        ("06 - Hardware & Local Inference", [
-            ("GPUs, Unified Memory & Mini PCs", [#"\b(rtx|gpu|vram|unified memory|shared memory|mac studio|m[1-4] max|m[1-4] ultra|ryzen ai|strix halo|dgx|spark|mini pc|3090|4090|5090)\b"#]),
-            ("Local Runtimes (Ollama, vLLM, llama.cpp)", [#"\b(ollama|llama\.cpp|vllm|lm studio|mlx|exllamav2|local llm|run locally|offline ai|on-device)\b"#]),
-            ("Free Cloud Compute & TPUs", [#"\b(colab|kaggle|tpu|free gpu|free compute|modal|runpod|vast\.ai|lambda labs|330 gb)\b"#]),
-            ("Robotics, Edge & IoT", [#"\b(robot|humanoid|raspberry pi|arduino|esp32|jetson|drone|lidar|sensor|3d print|embedded)\b"#])
-        ]),
-        ("07 - Security, Privacy & OSINT", [
-            ("OSINT & Recon Tools", [#"\b(osint|recon|shodan|maltego|geolocation|metadata|exif|dork|google dork|investigat|public record|whois)\b"#]),
-            ("AppSec, Pentesting & Vulns", [#"\b(pentest|vulnerabilit|exploit|cve|xss|sql injection|burp suite|kali|reverse engineer|prompt injection|red team)\b"#]),
-            ("Privacy, OpSec & Self-Hosting", [#"\b(privacy|opsec|self[- ]host|wireguard|tailscale|vpn|tor|degoogle|grapheneos|encrypted|zero[- ]knowledge|homelab)\b"#])
-        ]),
-        ("08 - Tech News, Macro & Commentary", [
-            ("Industry News & Policy", [#"\b(regulation|congress|government|lawsuit|copyright|antitrust|openai|anthropic|nvidia|meta|google|microsoft|acquisition)\b"#]),
-            ("Career, Startups & Strategy", [#"\b(career|resume|interview|software engineer|junior dev|founder|venture capital|vc|equity|productivity)\b"#])
-        ])
+    // Starter seed categories (expanded automatically whenever a Reel introduces a new domain)
+    private static let seedChapters: [(chapter: String, signals: [String])] = [
+        ("01 - AI Models & Foundation Labs", ["llm", "gpt", "claude", "gemini", "deepseek", "qwen", "llama", "mistral", "grok", "reasoning", "fine-tune", "lora", "gguf", "quantization", "benchmark", "vlm", "multimodal", "openai", "anthropic"]),
+        ("02 - AI Harnesses, Agents & Coding", ["claude code", "codex", "aider", "cline", "cursor", "windsurf", "agent", "multi-agent", "langgraph", "crewai", "mcp", "model context protocol", "rag", "vector", "embedding", "memory", "vibe coding", "ide", "copilot"]),
+        ("03 - AI Workflows & Automation", ["n8n", "make.com", "zapier", "automation", "workflow", "webhook", "prompt", "system prompt", "playwright", "puppeteer", "browser-use", "scrape", "scraper", "lead gen", "outreach", "crm"]),
+        ("04 - Generative Media & Content", ["sora", "runway", "kling", "veo", "wan", "luma", "minimax", "video generation", "comfyui", "flux", "midjourney", "stable diffusion", "elevenlabs", "whisper", "tts", "voice", "suno", "hook", "viral", "carousel", "capcut", "editing"]),
+        ("05 - Full-Stack, Data & SaaS", ["react", "next.js", "tailwind", "swift", "swiftui", "xcode", "ios", "python", "typescript", "postgres", "supabase", "firebase", "sqlite", "redis", "fastapi", "node", "docker", "api", "database", "saas", "stripe", "mvp"]),
+        ("06 - Hardware & Local Inference", ["rtx", "gpu", "vram", "unified memory", "mac studio", "ryzen", "dgx", "mini pc", "3090", "4090", "5090", "ollama", "llama.cpp", "vllm", "lm studio", "mlx", "local", "tpu", "raspberry pi", "esp32", "robot"]),
+        ("07 - Security, Privacy & OSINT", ["osint", "recon", "shodan", "geolocation", "metadata", "dork", "pentest", "vulnerability", "cve", "exploit", "prompt injection", "privacy", "opsec", "self-host", "wireguard", "tailscale", "vpn", "homelab"]),
+        ("08 - Business, Finance & Growth", ["startup", "founder", "venture capital", "mrr", "arr", "marketing", "seo", "ads", "shopify", "ecommerce", "real estate", "investing", "sales", "pricing", "monetization", "brand"]),
+        ("09 - Health, Lifestyle & Productivity", ["workout", "fitness", "nutrition", "protein", "sleep", "dopamine", "focus", "habit", "productivity", "mindset", "book", "study", "travel", "cooking", "recipe"]),
+        ("10 - Tech News & Commentary", ["regulation", "congress", "lawsuit", "copyright", "antitrust", "nvidia", "meta", "google", "microsoft", "acquisition", "career", "interview", "news"])
+    ]
+
+    private static let stopWords: Set<String> = [
+        "the", "and", "for", "that", "this", "with", "you", "your", "are", "was", "were", "have", "has",
+        "had", "not", "but", "what", "all", "can", "her", "his", "one", "our", "out", "use", "using",
+        "used", "how", "why", "when", "where", "who", "which", "their", "them", "they", "from", "into",
+        "just", "like", "make", "makes", "made", "more", "most", "new", "now", "only", "other", "over",
+        "such", "than", "then", "there", "these", "those", "through", "very", "way", "well", "will",
+        "would", "could", "should", "about", "after", "also", "back", "because", "been", "before",
+        "being", "between", "both", "come", "day", "did", "does", "doing", "done", "down", "each",
+        "even", "every", "first", "get", "gets", "getting", "give", "goes", "going", "good", "great",
+        "here", "high", "him", "its", "keep", "know", "last", "let", "little", "long", "look", "many",
+        "may", "might", "much", "must", "need", "never", "next", "off", "old", "once", "open", "own",
+        "part", "people", "place", "point", "put", "right", "same", "say", "says", "see", "seem",
+        "set", "she", "show", "shows", "since", "some", "something", "still", "take", "takes", "tell",
+        "thing", "things", "think", "time", "today", "too", "try", "trying", "two", "under", "until",
+        "want", "wants", "work", "works", "working", "world", "year", "years", "reel", "reels", "video",
+        "instagram", "post", "link", "bio", "comment", "follow", "save", "share", "watch", "really", "actually"
     ]
 
     private struct IndexedEntry {
@@ -143,6 +128,15 @@ final class ObsidianVaultWriter {
         let headline = String((firstSentence.isEmpty ? cleanCode : firstSentence).prefix(95))
         let trigger = extractDMTrigger(caption: caption, transcript: transcript)
 
+        let existingStructure = loadExistingStructure(chaptersDir: chaptersDir)
+        let placements = classifyOrCreateCategoryAndSubcategory(
+            headline: headline,
+            caption: caption,
+            transcript: transcript,
+            visuals: visualNotes,
+            existingStructure: existingStructure
+        )
+
         let entry = IndexedEntry(
             shortcode: cleanCode,
             url: reelURL,
@@ -151,7 +145,7 @@ final class ObsidianVaultWriter {
             trigger: trigger,
             transcript: transcript.trimmingCharacters(in: .whitespacesAndNewlines),
             visuals: visualNotes.trimmingCharacters(in: .whitespacesAndNewlines),
-            placements: classifyEntry(headline: headline, caption: caption, transcript: transcript, visuals: visualNotes)
+            placements: placements
         )
 
         let entryFile = entriesDir.appendingPathComponent("\(cleanCode).md")
@@ -159,10 +153,286 @@ final class ObsidianVaultWriter {
         try rebuildTextbookIndexes(textbookDir: textbookDir, vaultPrefix: textbookPrefix)
 
         let primary = entry.placements.first
-        return "\(textbookPrefix)/Chapters/\(primary?.cat ?? "08 - Tech News, Macro & Commentary")/\(primary?.subcat ?? "Industry News & Policy")"
+        return "\(textbookPrefix)/Chapters/\(primary?.cat ?? "General")/\(primary?.subcat ?? "General Insights")"
     }
 
-    // MARK: - Classification & Parsing
+    // MARK: - Dynamic Category + Subcategory Recognition
+
+    private func loadExistingStructure(chaptersDir: URL) -> [String: [String]] {
+        let fm = FileManager.default
+        var structure: [String: [String]] = [:]
+        guard let catFolders = try? fm.contentsOfDirectory(at: chaptersDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return structure
+        }
+        for folder in catFolders {
+            let isDir = (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            let catName = folder.lastPathComponent
+            let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            let subcats = files
+                .filter { $0.pathExtension.lowercased() == "md" }
+                .map { $0.deletingPathExtension().lastPathComponent }
+                .filter { $0 != catName }
+            structure[catName] = subcats
+        }
+        return structure
+    }
+
+    private func classifyOrCreateCategoryAndSubcategory(
+        headline: String,
+        caption: String,
+        transcript: String,
+        visuals: String,
+        existingStructure: [String: [String]]
+    ) -> [(cat: String, subcat: String)] {
+        let combinedText = [headline, caption, transcript, String(visuals.prefix(800))].joined(separator: "\n")
+        let lowerBlob = combinedText.lowercased()
+        let extractedTopics = extractTopicsWithNLP(from: combinedText)
+
+        // Step 1: Check if an existing Subcategory in the vault already matches this Reel
+        var bestSubMatch: (score: Int, cat: String, subcat: String)?
+        for (cat, subcats) in existingStructure {
+            for subcat in subcats {
+                let score = scoreLabelMatch(label: subcat, blob: lowerBlob, extractedTopics: extractedTopics)
+                if score >= 3, (bestSubMatch == nil || score > bestSubMatch!.score) {
+                    bestSubMatch = (score, cat, subcat)
+                }
+            }
+        }
+        if let subMatch = bestSubMatch {
+            return [(subMatch.cat, subMatch.subcat)]
+        }
+
+        // Step 2: Match against existing Category folders OR starter seed Categories
+        var bestCatMatch: (score: Int, cat: String)?
+
+        // 2a. Score existing category folders on disk (including previously auto-created ones)
+        for existingCat in existingStructure.keys {
+            let cleanLabel = stripNumberPrefix(existingCat)
+            let score = scoreLabelMatch(label: cleanLabel, blob: lowerBlob, extractedTopics: extractedTopics)
+            if score >= 2, (bestCatMatch == nil || score > bestCatMatch!.score) {
+                bestCatMatch = (score, existingCat)
+            }
+        }
+
+        // 2b. Score starter seed categories
+        for seed in Self.seedChapters {
+            var hits = 0
+            for sig in seed.signals {
+                if lowerBlob.contains(sig) {
+                    hits += (sig.contains(" ") ? 2 : 1)
+                }
+            }
+            if hits >= 2 {
+                let coreTitle = stripNumberPrefix(seed.chapter).lowercased()
+                let resolvedName = existingStructure.keys.first(where: { $0.lowercased().contains(coreTitle) }) ?? seed.chapter
+                if bestCatMatch == nil || hits > bestCatMatch!.score {
+                    bestCatMatch = (hits, resolvedName)
+                }
+            }
+        }
+
+        // Step 3: Resolve or mint the Category, then mint a specific Subcategory inside it
+        if let catMatch = bestCatMatch {
+            let newSub = synthesizeSubcategoryName(
+                topics: extractedTopics,
+                headline: headline,
+                excludingCategoryTitle: stripNumberPrefix(catMatch.cat)
+            )
+            return [(catMatch.cat, newSub)]
+        } else {
+            // Nothing in existing or seed categories fits -> create a brand-new numbered Category + Subcategory
+            let (newCategoryTitle, newSubcategoryTitle) = synthesizeNewCategoryAndSubcategory(
+                topics: extractedTopics,
+                headline: headline,
+                existingCategories: Array(existingStructure.keys)
+            )
+            return [(newCategoryTitle, newSubcategoryTitle)]
+        }
+    }
+
+    private func synthesizeNewCategoryAndSubcategory(
+        topics: [String],
+        headline: String,
+        existingCategories: [String]
+    ) -> (cat: String, subcat: String) {
+        let nextNum = nextCategoryNumber(existingCategories: existingCategories)
+        let prefix = String(format: "%02d - ", nextNum)
+
+        // Broaden the top topic using NLEmbedding neighbor / umbrella term if available, or use top topic
+        let primaryTopic = topics.first(where: { $0.count >= 3 }) ?? fallbackTopicFromHeadline(headline)
+        let broadDomain = inferBroadDomainName(for: primaryTopic) ?? slugify(primaryTopic)
+
+        // Pick a second distinct topic for the subcategory so Chapter != Subchapter
+        let secondaryTopic = topics.first(where: {
+            $0.lowercased() != broadDomain.lowercased() && !$0.lowercased().contains(broadDomain.lowercased())
+        })
+
+        let subcat: String
+        if let sec = secondaryTopic {
+            subcat = slugify(sec)
+        } else if primaryTopic.lowercased() != broadDomain.lowercased() {
+            subcat = slugify(primaryTopic)
+        } else {
+            subcat = slugify("\(broadDomain) Guides & Breakdowns")
+        }
+
+        return ("\(prefix)\(broadDomain)", subcat)
+    }
+
+    private func inferBroadDomainName(for topic: String) -> String? {
+        guard let embedding = NLEmbedding.wordEmbedding(for: .english) else { return nil }
+        let anchors = [
+            "Cooking & Culinary", "Automotive & Cars", "Music Production", "Fitness & Training",
+            "Personal Finance", "Architecture & Design", "Photography & Film", "Gaming & Esports",
+            "Fashion & Style", "Woodworking & DIY", "Psychology & Mindset", "Science & Engineering",
+            "Travel & Outdoors", "Sports & Athletics", "Crypto & Web3", "E-Commerce & Retail"
+        ]
+        var bestAnchor: (dist: Double, name: String)?
+        let queryWord = topic.components(separatedBy: " ").last?.lowercased() ?? topic.lowercased()
+        guard embedding.contains(queryWord) else { return nil }
+
+        for anchor in anchors {
+            let anchorKey = anchor.components(separatedBy: " ").first?.lowercased() ?? ""
+            if embedding.contains(anchorKey) {
+                let d = embedding.distance(between: queryWord, and: anchorKey)
+                if d < 0.85, (bestAnchor == nil || d < bestAnchor!.dist) {
+                    bestAnchor = (d, anchor)
+                }
+            }
+        }
+        return bestAnchor?.name
+    }
+
+    private func nextCategoryNumber(existingCategories: [String]) -> Int {
+        let seedMax = Self.seedChapters.count
+        let diskMax = existingCategories.compactMap { name -> Int? in
+            let numPart = name.components(separatedBy: " - ").first?.trimmingCharacters(in: .whitespaces) ?? ""
+            return Int(numPart)
+        }.max() ?? 0
+        return max(seedMax, diskMax) + 1
+    }
+
+    private func extractTopicsWithNLP(from text: String) -> [String] {
+        var scores: [String: Int] = [:]
+
+        let entityTagger = NLTagger(tagSchemes: [.nameType])
+        entityTagger.string = text
+        let entityOptions: NLTagger.Options = [.omitPunctuation, .omitWhitespace, .joinNames]
+        entityTagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .nameType, options: entityOptions) { tag, range in
+            if let tag = tag, [.organizationName, .personalName, .placeName].contains(tag) {
+                let raw = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let cleaned = cleanTopicPhrase(raw)
+                if cleaned.count >= 2 && !Self.stopWords.contains(cleaned.lowercased()) {
+                    scores[cleaned, default: 0] += 4
+                }
+            }
+            return true
+        }
+
+        let lexTagger = NLTagger(tagSchemes: [.lexicalClass])
+        lexTagger.string = text
+        var tokens: [(word: String, tag: NLTag?)] = []
+        lexTagger.enumerateTags(in: text.startIndex..<text.endIndex, unit: .word, scheme: .lexicalClass, options: [.omitPunctuation, .omitWhitespace]) { tag, range in
+            let w = String(text[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if w.count >= 3 { tokens.append((w, tag)) }
+            return true
+        }
+
+        for i in 0..<tokens.count {
+            let cur = tokens[i]
+            let low = cur.word.lowercased()
+            guard !Self.stopWords.contains(low) else { continue }
+
+            let hasUpperMid = cur.word.dropFirst().contains(where: { $0.isUppercase })
+            let isAcronym = cur.word.count >= 2 && cur.word.count <= 6 && cur.word == cur.word.uppercased() && cur.word.allSatisfy(\.isLetter)
+            if hasUpperMid || isAcronym {
+                scores[cur.word, default: 0] += 3
+            } else if cur.tag == .noun {
+                scores[cur.word.capitalized, default: 0] += 1
+            }
+
+            if i + 1 < tokens.count {
+                let next = tokens[i + 1]
+                let nextLow = next.word.lowercased()
+                if !Self.stopWords.contains(nextLow),
+                   (cur.tag == .noun || cur.tag == .adjective),
+                   next.tag == .noun {
+                    let bigram = "\(cur.word.capitalized) \(next.word.capitalized)"
+                    scores[bigram, default: 0] += 2
+                }
+            }
+        }
+
+        return scores
+            .sorted { $0.value != $1.value ? $0.value > $1.value : $0.key.count > $1.key.count }
+            .map(\.key)
+    }
+
+    private func scoreLabelMatch(label: String, blob: String, extractedTopics: [String]) -> Int {
+        let labelLower = label.lowercased()
+        if blob.contains(labelLower) { return 5 }
+
+        let tokens = labelLower
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 3 && !Self.stopWords.contains($0) && $0 != "workflows" && $0 != "tools" && $0 != "systems" && $0 != "guides" && $0 != "breakdowns" }
+
+        guard !tokens.isEmpty else { return 0 }
+
+        var score = 0
+        let topicSet = Set(extractedTopics.map { $0.lowercased() })
+        for tok in tokens {
+            if topicSet.contains(where: { $0.contains(tok) || tok.contains($0) }) {
+                score += 2
+            } else if blob.contains(tok) {
+                score += 1
+            }
+        }
+        return score
+    }
+
+    private func synthesizeSubcategoryName(topics: [String], headline: String, excludingCategoryTitle: String) -> String {
+        let excluded = excludingCategoryTitle.lowercased()
+        let filtered = topics.filter { !excluded.contains($0.lowercased()) }
+
+        if let twoWord = filtered.first(where: { $0.contains(" ") && $0.count <= 28 }) {
+            return slugify(twoWord)
+        }
+
+        let singles = filtered.filter { !$0.contains(" ") && $0.count >= 2 }
+        if singles.count >= 2 {
+            let combined = "\(singles[0]) & \(singles[1])"
+            if combined.count <= 32 { return slugify(combined) }
+        }
+        if let first = singles.first {
+            return slugify("\(first) Workflows & Insights")
+        }
+
+        return fallbackTopicFromHeadline(headline)
+    }
+
+    private func fallbackTopicFromHeadline(_ headline: String) -> String {
+        let words = headline
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { $0.count >= 4 && !Self.stopWords.contains($0.lowercased()) }
+            .prefix(2)
+            .map(\.capitalized)
+        return words.isEmpty ? "General Insights" : slugify(words.joined(separator: " "))
+    }
+
+    private func stripNumberPrefix(_ chapter: String) -> String {
+        if let range = chapter.range(of: #"^\d+\s*-\s*"#, options: .regularExpression) {
+            return String(chapter[range.upperBound...]).trimmingCharacters(in: .whitespaces)
+        }
+        return chapter
+    }
+
+    private func cleanTopicPhrase(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed == trimmed.lowercased() ? trimmed.capitalized : trimmed
+    }
+
+    // MARK: - Helpers
 
     private func resolveTextbookPrefix(destination: String) -> String {
         let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -195,54 +465,13 @@ final class ObsidianVaultWriter {
         return String(combined[range]).uppercased()
     }
 
-    private func classifyEntry(headline: String, caption: String, transcript: String, visuals: String) -> [(cat: String, subcat: String)] {
-        let blob = [headline, caption, transcript, String(visuals.prefix(600))]
-            .joined(separator: " ")
-            .lowercased()
-
-        var scored: [(hits: Int, cat: String, subcat: String)] = []
-        let fullRange = NSRange(blob.startIndex..., in: blob)
-
-        for (cat, subcats) in Self.taxonomy {
-            for (subcat, patterns) in subcats {
-                var hits = 0
-                for pat in patterns {
-                    if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
-                        hits += regex.numberOfMatches(in: blob, range: fullRange)
-                    }
-                }
-                if hits > 0 { scored.append((hits, cat, subcat)) }
-            }
-        }
-
-        scored.sort { $0.hits > $1.hits }
-
-        var placements: [(cat: String, subcat: String)] = []
-        var seenCats = Set<String>()
-
-        for (idx, item) in scored.enumerated() {
-            if idx == 0 {
-                placements.append((item.cat, item.subcat))
-                seenCats.insert(item.cat)
-            } else if item.hits >= 2 && !seenCats.contains(item.cat) && placements.count < 3 {
-                placements.append((item.cat, item.subcat))
-                seenCats.insert(item.cat)
-            }
-        }
-
-        if placements.isEmpty {
-            placements.append(("08 - Tech News, Macro & Commentary", "Industry News & Policy"))
-        }
-        return placements
-    }
-
     // MARK: - Markdown Rendering & Index Rebuilder
 
     private func renderEntryMarkdown(_ entry: IndexedEntry, vaultPrefix: String) -> String {
         let catLinks = entry.placements.map { "\"[[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.cat))|\($0.cat)]]\"" }
         let subcatLinks = entry.placements.map { "\"[[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.subcat))|\($0.subcat)]]\"" }
         let tags = Array(Set(entry.placements.map { placement -> String in
-            let cPart = placement.cat.components(separatedBy: " - ").last?.lowercased().replacingOccurrences(of: " ", with: "-") ?? "general"
+            let cPart = stripNumberPrefix(placement.cat).lowercased().replacingOccurrences(of: " ", with: "-")
             let sPart = placement.subcat.lowercased().replacingOccurrences(of: " ", with: "-")
             return "reel-textbook/\(cPart)/\(sPart)".replacingOccurrences(of: #"[^a-z0-9_/-]"#, with: "", options: .regularExpression)
         })).sorted()
@@ -288,7 +517,7 @@ final class ObsidianVaultWriter {
         var allEntries: [IndexedEntry] = []
         for file in mdFiles {
             if let text = try? String(contentsOf: file, encoding: .utf8),
-               let parsed = parseStoredEntry(markdown: text, fallbackCode: file.deletingPathExtension().lastPathComponent) {
+               let parsed = parseStoredEntry(markdown: text, fallbackCode: file.deletingPathExtension().lastPathComponent, chaptersDir: chaptersDir) {
                 allEntries.append(parsed)
             }
         }
@@ -429,7 +658,7 @@ final class ObsidianVaultWriter {
             .write(to: textbookDir.appendingPathComponent("00_Master_Index.md"), atomically: true, encoding: .utf8)
     }
 
-    private func parseStoredEntry(markdown: String, fallbackCode: String) -> IndexedEntry? {
+    private func parseStoredEntry(markdown: String, fallbackCode: String, chaptersDir: URL) -> IndexedEntry? {
         func firstMatch(_ pattern: String) -> String? {
             guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]),
                   let m = regex.firstMatch(in: markdown, range: NSRange(markdown.startIndex..., in: markdown)),
@@ -445,7 +674,21 @@ final class ObsidianVaultWriter {
 
         let transcript = extractSection(title: "## Spoken Transcript (Whisper)", from: markdown)
         let visuals = extractSection(title: "## On-Screen Visuals & UI (Vision OCR)", from: markdown)
-        let placements = classifyEntry(headline: headline, caption: "", transcript: transcript, visuals: visuals)
+
+        let savedCats = extractWikiLabels(fromLinePrefix: "categories:", in: markdown)
+        let savedSubs = extractWikiLabels(fromLinePrefix: "subcategories:", in: markdown)
+        var placements: [(cat: String, subcat: String)] = []
+        if !savedCats.isEmpty && savedCats.count == savedSubs.count {
+            placements = Array(zip(savedCats, savedSubs))
+        } else {
+            placements = classifyOrCreateCategoryAndSubcategory(
+                headline: headline,
+                caption: "",
+                transcript: transcript,
+                visuals: visuals,
+                existingStructure: loadExistingStructure(chaptersDir: chaptersDir)
+            )
+        }
 
         return IndexedEntry(
             shortcode: code,
@@ -457,6 +700,17 @@ final class ObsidianVaultWriter {
             visuals: visuals,
             placements: placements
         )
+    }
+
+    private func extractWikiLabels(fromLinePrefix prefix: String, in markdown: String) -> [String] {
+        guard let line = markdown.components(separatedBy: .newlines).first(where: { $0.hasPrefix(prefix) }),
+              let regex = try? NSRegularExpression(pattern: #"\[\[[^|\]]+\|([^\]]+)\]\]"#) else {
+            return []
+        }
+        return regex.matches(in: line, range: NSRange(line.startIndex..., in: line)).compactMap { match in
+            guard let range = Range(match.range(at: 1), in: line) else { return nil }
+            return String(line[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
     }
 
     private func extractSection(title: String, from text: String) -> String {

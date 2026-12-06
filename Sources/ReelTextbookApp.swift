@@ -40,14 +40,18 @@ final class PipelineViewModel: ObservableObject {
 
     @Published var linkedVaultName: String = "Not Linked"
     @Published var creatorHandleInput: String = ""
-    @Published var statusLog: [String] = ["Ready (Hybrid Share Sheet + BGProcessing Mode)."]
+    @Published var statusLog: [String] = ["Ready (SmolVLM2-2.2B + Dynamic Textbook Mode)."]
     @Published var isListening: Bool = false
     @Published var isProcessing: Bool = false
     @Published var showFolderPicker: Bool = false
+    @Published var showSavedBrowserSheet: Bool = false
+    @Published var smolVLMReady: Bool = false
+    @Published var isDownloadingModel: Bool = false
     @Published var queue: [QueuedReelItem] = []
 
     private let defaults = UserDefaults.standard
     private let queueKey = "tg_persisted_queue_items"
+    private var customDestinations: [String: String] = [:]
     private let writer = ObsidianVaultWriter()
     private let inference = SequentialInferenceEngine()
 
@@ -56,14 +60,36 @@ final class PipelineViewModel: ObservableObject {
             linkedVaultName = url.lastPathComponent
         }
         restoreQueue()
+        Task {
+            smolVLMReady = await SmolVLM2Engine.shared.isModelReady()
+        }
     }
 
     func log(_ message: String) {
         statusLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] \(message)", at: 0)
     }
 
+    func downloadSmolVLM2() async {
+        guard !isDownloadingModel else { return }
+        isDownloadingModel = true
+        defer { isDownloadingModel = false }
+        do {
+            try await SmolVLM2Engine.shared.downloadModels { [weak self] msg in
+                Task { @MainActor in
+                    self?.log(msg)
+                }
+            }
+            smolVLMReady = await SmolVLM2Engine.shared.isModelReady()
+        } catch {
+            log("Model download failed: \(error.localizedDescription)")
+        }
+    }
+
     private func saveQueue() {
-        let encoded = queue.map { "\($0.destination.rawValue)|||\($0.url.absoluteString)" }
+        let encoded = queue.map { item -> String in
+            let dest = customDestinations[item.url.absoluteString] ?? item.destination.rawValue
+            return "\(dest)|||\(item.url.absoluteString)"
+        }
         defaults.set(encoded, forKey: queueKey)
     }
 
@@ -72,6 +98,7 @@ final class PipelineViewModel: ObservableObject {
         queue = encoded.compactMap { entry in
             let parts = entry.components(separatedBy: "|||")
             guard parts.count == 2, let url = URL(string: parts[1]) else { return nil }
+            customDestinations[url.absoluteString] = parts[0]
             let dest = DestinationTarget(rawValue: parts[0]) ?? .autoDetect
             return QueuedReelItem(url: url, destination: dest)
         }
@@ -93,7 +120,7 @@ final class PipelineViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Path 1: Invisible Share Sheet / URL Handler
+    // MARK: - Path 1: Share Sheet / Shortcut URL Handler
 
     func handleIncomingURL(_ incoming: URL) async {
         guard incoming.scheme?.lowercased() == "reeltextbook" else { return }
@@ -106,18 +133,20 @@ final class PipelineViewModel: ObservableObject {
             return
         }
 
-        let destRaw = queryItems.first(where: { $0.name == "dest" })?.value ?? "Auto-Detect"
-        let target = DestinationTarget(rawValue: destRaw) ?? .autoDetect
+        let rawDest = queryItems.first(where: { $0.name == "dest" })?.value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let destLabel = rawDest.isEmpty ? "Auto-Detect" : rawDest
+        let target = DestinationTarget(rawValue: destLabel) ?? .autoDetect
 
+        customDestinations[reelURL.absoluteString] = destLabel
         if !queue.contains(where: { $0.url == reelURL }) {
             queue.append(QueuedReelItem(url: reelURL, destination: target))
             saveQueue()
         }
-        log("Share Sheet received Reel → \(destRaw). Starting background pipeline...")
-        await processBatchQueue(destinationLabel: destRaw)
+        log("Received Reel → '\(destLabel)'. Running SmolVLM2-2.2B & indexing...")
+        await processBatchQueue(destinationLabel: destLabel)
     }
 
-    // MARK: - Path 2: BGProcessingTask (Overnight / Charging Telegram Drain)
+    // MARK: - Path 2: BGProcessingTask
 
     func scheduleBackgroundProcessing() {
         let request = BGProcessingTaskRequest(identifier: AppDelegate.bgTaskIdentifier)
@@ -129,18 +158,13 @@ final class PipelineViewModel: ObservableObject {
 
     func handleBackgroundProcessingTask(_ task: BGProcessingTask) async {
         scheduleBackgroundProcessing()
-
         let worker = Task { @MainActor in
             await startAutoListener(singleBurst: true)
             if !queue.isEmpty {
                 await processBatchQueue(destinationLabel: "Auto-Detect")
             }
         }
-
-        task.expirationHandler = {
-            worker.cancel()
-        }
-
+        task.expirationHandler = { worker.cancel() }
         await worker.value
         task.setTaskCompleted(success: true)
     }
@@ -160,9 +184,7 @@ final class PipelineViewModel: ObservableObject {
             }
         }
         defer {
-            if bgTask != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTask)
-            }
+            if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
         }
 
         let poller = TelegramPoller(token: botToken)
@@ -193,21 +215,20 @@ final class PipelineViewModel: ObservableObject {
             if data.hasPrefix("run:") {
                 let chosen = String(data.dropFirst(4))
                 let target = DestinationTarget(rawValue: chosen) ?? .autoDetect
-
                 if queue.isEmpty {
                     await poller.sendMessage(chatId: chatId, text: "Queue already processed (check Obsidian).")
                     return
                 }
-
                 for idx in queue.indices {
                     queue[idx].destination = target
+                    customDestinations[queue[idx].url.absoluteString] = chosen
                 }
                 saveQueue()
                 await poller.sendMessage(chatId: chatId, text: "Processing \(queue.count) Reel(s) → \(chosen)...")
                 await processBatchQueue(destinationLabel: chosen, poller: poller)
             } else if data == "queue:hold" {
                 scheduleBackgroundProcessing()
-                await poller.sendMessage(chatId: chatId, text: "Holding \(queue.count) Reel(s). Will auto-compile when charging or on /run.")
+                await poller.sendMessage(chatId: chatId, text: "Holding \(queue.count) Reel(s).")
             }
             return
         }
@@ -226,16 +247,14 @@ final class PipelineViewModel: ObservableObject {
             } else if trimmed.hasPrefix("@") {
                 await compileCreator(handle: trimmed, notifyChatId: msg.chat.id, poller: poller)
             } else if let url = extractFirstURL(in: trimmed) {
+                customDestinations[url.absoluteString] = "Auto-Detect"
                 if !queue.contains(where: { $0.url == url }) {
                     queue.append(QueuedReelItem(url: url, destination: .autoDetect))
                     saveQueue()
                     scheduleBackgroundProcessing()
                 }
                 log("Queued Reel (\(queue.count))")
-                await poller.sendQuickActionKeyboard(
-                    chatId: msg.chat.id,
-                    text: "Queued (\(queue.count)). Tap where to save & run:"
-                )
+                await poller.sendQuickActionKeyboard(chatId: msg.chat.id, text: "Queued (\(queue.count)). Tap where to save & run:")
             }
         }
     }
@@ -251,9 +270,7 @@ final class PipelineViewModel: ObservableObject {
         }
         defer {
             isProcessing = false
-            if bgTask != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTask)
-            }
+            if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
         }
 
         let items = queue
@@ -268,15 +285,21 @@ final class PipelineViewModel: ObservableObject {
                 log("Anti-rate-limit pause (8–16s)...")
                 await processor.paceBetweenRequests()
             }
-            log("Processing [\(index + 1)/\(items.count)] \(item.url.lastPathComponent)...")
+            let itemDest = customDestinations.removeValue(forKey: item.url.absoluteString) ?? destinationLabel
+            log("Processing [\(index + 1)/\(items.count)] \(item.url.lastPathComponent) → \(itemDest)...")
             do {
                 let media = try await processor.downloadAndExtract(from: item.url)
                 defer { processor.cleanupTempFile(at: media.tempVideoURL) }
 
                 let note = await inference.analyze(media: media, sourceURL: item.url, destination: item.destination)
-                try writer.write(note: note)
+                let savedPath = try writer.write(
+                    note: note,
+                    destinationOverride: itemDest,
+                    visualNotesOverride: media.visualDescription,
+                    accountOverride: media.creatorHandle
+                )
                 savedCount += 1
-                log("Saved to \(note.chapterFolder) & deleted temp video.")
+                log("Saved → \(savedPath)")
             } catch {
                 log("Failed \(item.url.absoluteString): \(error.localizedDescription)")
             }
@@ -292,14 +315,60 @@ final class PipelineViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Authenticated Saved Reels Sync (Returns verified shortcodes for Bulk Unsave)
+
+    func syncAuthenticatedSavedReels(urls: [URL], cookieHeader: String, destination: String) async -> [String] {
+        guard !urls.isEmpty else { return [] }
+        isProcessing = true
+        defer { isProcessing = false }
+
+        let processor = ReelMediaProcessor()
+        var savedShortcodes: [String] = []
+
+        for (index, url) in urls.enumerated() {
+            if index > 0 {
+                log("Anti-rate-limit pause (8–16s)...")
+                await processor.paceBetweenRequests()
+            }
+            log("Saved Sync [\(index + 1)/\(urls.count)] \(url.lastPathComponent)...")
+            do {
+                let media = try await processor.downloadAndExtract(from: url, cookieHeader: cookieHeader)
+                defer { processor.cleanupTempFile(at: media.tempVideoURL) }
+
+                let note = await inference.analyze(media: media, sourceURL: url, destination: .autoDetect)
+                let savedPath = try writer.write(
+                    note: note,
+                    destinationOverride: destination,
+                    visualNotesOverride: media.visualDescription,
+                    accountOverride: media.creatorHandle
+                )
+                let code = url.pathComponents.last(where: { $0 != "/" && $0 != "reel" && $0 != "p" }) ?? url.lastPathComponent
+                savedShortcodes.append(code)
+                log("Saved → \(savedPath)")
+            } catch {
+                log("Skipped \(url.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+        await inference.unloadModel()
+        return savedShortcodes
+    }
+
+    // MARK: - Creator Username Batch Compiler
+
     func compileCreator(handle: String, notifyChatId: Int64? = nil, poller: TelegramPoller? = nil) async {
+        let normalizedHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "https://www.instagram.com/", with: "")
+            .replacingOccurrences(of: "https://instagram.com/", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/@"))
+        let atHandle = "@\(normalizedHandle)"
+
         let crawler = ProfileReelsCrawler()
         let processor = ReelMediaProcessor()
-        log("Crawling public Reels for \(handle)...")
+        log("Crawling Reels for \(atHandle)...")
 
         do {
-            let urls = try await crawler.fetchRecentReelURLs(for: handle)
-            log("Found \(urls.count) Reels for \(handle).")
+            let urls = try await crawler.fetchRecentReelURLs(for: atHandle)
+            log("Found \(urls.count) Reels for \(atHandle).")
             for (index, url) in urls.enumerated() {
                 if index > 0 {
                     log("Anti-rate-limit pause (8–16s)...")
@@ -308,13 +377,19 @@ final class PipelineViewModel: ObservableObject {
                 let media = try await processor.downloadAndExtract(from: url)
                 defer { processor.cleanupTempFile(at: media.tempVideoURL) }
 
-                let note = await inference.analyze(media: media, sourceURL: url, destination: .personB, forcedCreator: handle)
-                try writer.write(note: note)
+                let note = await inference.analyze(media: media, sourceURL: url, destination: .personB, forcedCreator: atHandle)
+                let savedPath = try writer.write(
+                    note: note,
+                    destinationOverride: atHandle,
+                    visualNotesOverride: media.visualDescription,
+                    accountOverride: atHandle
+                )
+                log("[\(index + 1)/\(urls.count)] Saved → \(savedPath)")
             }
             await inference.unloadModel()
-            log("Completed Creator Compilation for \(handle).")
+            log("Completed Creator Textbook: Reel-Textbook-\(normalizedHandle)")
             if let chatId = notifyChatId, let poller {
-                await poller.sendMessage(chatId: chatId, text: "Finished compiling \(urls.count) Reels into Creators/\(handle).md")
+                await poller.sendMessage(chatId: chatId, text: "Finished compiling \(urls.count) Reels into Reel-Textbook-\(normalizedHandle)/")
             }
         } catch {
             log("Creator crawl failed: \(error.localizedDescription)")
@@ -335,20 +410,21 @@ struct SaveReelIntent: AppIntent {
     @Parameter(title: "Reel URL")
     var reelURL: String
 
-    @Parameter(title: "Destination", default: "Auto-Detect")
+    @Parameter(title: "Textbook Name (blank = Auto-Detect, or type 'test')", default: "Auto-Detect")
     var destination: String
 
     @MainActor
     func perform() async throws -> some IntentResult & ProvidesDialog {
+        let chosen = destination.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Auto-Detect" : destination
         var components = URLComponents(string: "reeltextbook://save")!
         components.queryItems = [
             URLQueryItem(name: "url", value: reelURL),
-            URLQueryItem(name: "dest", value: destination)
+            URLQueryItem(name: "dest", value: chosen)
         ]
         if let url = components.url {
             await ReelTextbookApp.sharedViewModel.handleIncomingURL(url)
         }
-        return .result(dialog: "Saved Reel to \(destination) in Obsidian.")
+        return .result(dialog: "Saved Reel to \(chosen) in Obsidian.")
     }
 }
 
@@ -374,11 +450,7 @@ struct ReelTextbookApp: App {
         WindowGroup {
             NavigationStack {
                 Form {
-                    Section("1. Telegram Bot Token") {
-                        SecureField("Paste @BotFather Token", text: $vm.botToken)
-                    }
-
-                    Section("2. Obsidian Vault Folder") {
+                    Section("1. Obsidian Vault Folder") {
                         HStack {
                             Text("Linked Folder")
                             Spacer()
@@ -390,32 +462,55 @@ struct ReelTextbookApp: App {
                         }
                     }
 
-                    Section("3. Live Queue (\(vm.queue.count) queued)") {
+                    Section("2. Local Vision Model (SmolVLM2-2.2B Q4_K_M)") {
+                        HStack {
+                            Circle()
+                                .fill(vm.smolVLMReady ? Color.green : Color.orange)
+                                .frame(width: 10, height: 10)
+                            Text(vm.smolVLMReady ? "SmolVLM2-2.2B Ready (On-Device Metal)" : "Weights Not Downloaded (~1.7 GB)")
+                                .foregroundStyle(.secondary)
+                        }
+                        if !vm.smolVLMReady {
+                            Button(vm.isDownloadingModel ? "Downloading GGUF Weights..." : "Download SmolVLM2-2.2B Weights") {
+                                Task { await vm.downloadSmolVLM2() }
+                            }
+                            .disabled(vm.isDownloadingModel)
+                        }
+                    }
+
+                    Section("3. Sync & Unsave My Saved Reels") {
+                        Button("Open Instagram Saved Reels Grid") {
+                            vm.showSavedBrowserSheet = true
+                        }
+                        .disabled(vm.isProcessing)
+                    }
+
+                    Section("4. Compile Full Creator Textbook") {
+                        TextField("Enter creator username (e.g. @username)", text: $vm.creatorHandleInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("Fetch & Compile All Creator Posts") {
+                            let handle = vm.creatorHandleInput
+                            Task { await vm.compileCreator(handle: handle) }
+                        }
+                        .disabled(vm.isProcessing || vm.creatorHandleInput.isEmpty)
+                    }
+
+                    Section("5. Live Queue & Optional Telegram Bot") {
+                        SecureField("Optional @BotFather Token", text: $vm.botToken)
                         HStack {
                             Circle()
                                 .fill(vm.isListening ? Color.green : Color.orange)
                                 .frame(width: 10, height: 10)
-                            Text(vm.isProcessing ? "Processing Reels..." : (vm.isListening ? "Auto-Listening + BG Scheduled" : "Waiting for Bot Token"))
+                            Text(vm.isProcessing ? "Processing Reels..." : "\(vm.queue.count) queued")
                                 .foregroundStyle(.secondary)
                         }
-
                         if !vm.queue.isEmpty {
                             Button("Process Queue Now (\(vm.queue.count))") {
                                 Task { await vm.processBatchQueue() }
                             }
                             .disabled(vm.isProcessing)
                         }
-                    }
-
-                    Section("4. Compile Full Creator Textbook") {
-                        TextField("@username", text: $vm.creatorHandleInput)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Fetch & Compile All Reels") {
-                            let handle = vm.creatorHandleInput
-                            Task { await vm.compileCreator(handle: handle) }
-                        }
-                        .disabled(vm.isProcessing || vm.creatorHandleInput.isEmpty)
                     }
 
                     Section("Activity Log") {
@@ -439,6 +534,9 @@ struct ReelTextbookApp: App {
                     if scenePhase == .active, !vm.botToken.isEmpty {
                         await vm.startAutoListener(singleBurst: false)
                     }
+                }
+                .sheet(isPresented: $vm.showSavedBrowserSheet) {
+                    SavedReelsSyncSheet(vm: vm)
                 }
                 .fileImporter(
                     isPresented: $vm.showFolderPicker,

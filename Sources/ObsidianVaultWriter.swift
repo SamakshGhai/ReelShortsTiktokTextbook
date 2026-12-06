@@ -276,3 +276,374 @@ final class ObsidianVaultWriter {
             } else {
                 bodyLines.append(line)
             }
+        }
+        return (parsedCat, parsedSub, bodyLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private func hasWholeWord(_ term: String, in text: String) -> Bool {
+        let escaped = NSRegularExpression.escapedPattern(for: term.lowercased())
+        return text.range(of: "\\b\(escaped)\\b", options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private func isSemanticallyCoherent(contentText: String, candidateLabel: String) -> Bool {
+        guard let embedder = NLEmbedding.sentenceEmbedding(for: .english) else { return true }
+        let sample = String(contentText.prefix(500))
+        let distance = embedder.distance(between: sample, and: candidateLabel)
+        return distance < 1.10
+    }
+
+    private func classifyOrCreateCategoryAndSubcategory(
+        title: String,
+        caption: String,
+        transcript: String,
+        visuals: String,
+        existingStructure: [String: [String]]
+    ) -> [(String, String)] {
+        let parsed = parseAndStripVLMHeaders(from: visuals)
+        let fullContent = "\(title) \(caption) \(transcript) \(parsed.cleanVisuals)"
+
+        if let rawCat = parsed.category, !rawCat.isEmpty,
+           let rawSub = parsed.subcategory, !rawSub.isEmpty {
+            let cleanCatLabel = stripNumberPrefix(slugify(rawCat))
+            let cleanSubLabel = slugify(rawSub)
+
+            if isSemanticallyCoherent(contentText: fullContent, candidateLabel: "\(cleanCatLabel) \(cleanSubLabel)") {
+                if let matchedCat = existingStructure.keys.first(where: {
+                    stripNumberPrefix($0).caseInsensitiveCompare(cleanCatLabel) == .orderedSame
+                    || stripNumberPrefix($0).localizedCaseInsensitiveContains(cleanCatLabel)
+                    || cleanCatLabel.localizedCaseInsensitiveContains(stripNumberPrefix($0))
+                }) {
+                    let matchedSub = (existingStructure[matchedCat] ?? []).first(where: {
+                        $0.caseInsensitiveCompare(cleanSubLabel) == .orderedSame
+                        || $0.localizedCaseInsensitiveContains(cleanSubLabel)
+                        || cleanSubLabel.localizedCaseInsensitiveContains($0)
+                    }) ?? cleanSubLabel
+                    return [(matchedCat, matchedSub)]
+                }
+
+                if let seedMatch = Self.seedChapters.first(where: {
+                    stripNumberPrefix($0.chapter).localizedCaseInsensitiveContains(cleanCatLabel)
+                    || cleanCatLabel.localizedCaseInsensitiveContains(stripNumberPrefix($0.chapter))
+                }) {
+                    return [(seedMatch.chapter, cleanSubLabel)]
+                }
+
+                let nextNum = nextCategoryNumber(existingCategories: Array(existingStructure.keys))
+                let numberedCat = String(format: "%02d - %@", nextNum, cleanCatLabel)
+                return [(numberedCat, cleanSubLabel)]
+            }
+        }
+
+        var bestMatch: (chapter: String, subcategory: String, score: Int)?
+        for seed in Self.seedChapters {
+            for sub in seed.subcategories {
+                let hits = sub.signals.filter { hasWholeWord($0, in: fullContent) }.count
+                if hits >= 2 && hits > (bestMatch?.score ?? 0) {
+                    bestMatch = (seed.chapter, sub.name, hits)
+                }
+            }
+        }
+        if let bestMatch {
+            return [(bestMatch.chapter, bestMatch.subcategory)]
+        }
+
+        if let embedder = NLEmbedding.sentenceEmbedding(for: .english), !existingStructure.isEmpty {
+            let sample = String(fullContent.prefix(400))
+            var bestSemantic: (cat: String, sub: String, dist: Double)?
+            for (cat, subs) in existingStructure {
+                for sub in subs {
+                    let label = "\(stripNumberPrefix(cat)) \(sub)"
+                    let dist = embedder.distance(between: sample, and: label)
+                    if dist < 0.95 && dist < (bestSemantic?.dist ?? 10.0) {
+                        bestSemantic = (cat, sub, dist)
+                    }
+                }
+            }
+            if let bestSemantic {
+                return [(bestSemantic.cat, bestSemantic.sub)]
+            }
+        }
+
+        let synthesized = synthesizeTopicLabel(from: fullContent)
+        let nextNum = nextCategoryNumber(existingCategories: Array(existingStructure.keys))
+        let numberedCat = String(format: "%02d - %@", nextNum, synthesized.category)
+        return [(numberedCat, synthesized.subcategory)]
+    }
+
+    private func synthesizeTopicLabel(from text: String) -> (category: String, subcategory: String) {
+        let sample = String(text.prefix(600))
+        let tagger = NLTagger(tagSchemes: [.lexicalClass])
+        tagger.string = sample
+        var counts: [String: Int] = [:]
+        tagger.enumerateTags(
+            in: sample.startIndex..<sample.endIndex,
+            unit: .word,
+            scheme: .lexicalClass,
+            options: [.omitPunctuation, .omitWhitespace]
+        ) { tag, range in
+            if tag == .noun {
+                let word = String(sample[range]).capitalized
+                if word.count >= 4 {
+                    counts[word, default: 0] += 1
+                }
+            }
+            return true
+        }
+        let topNouns = counts.sorted { $0.value > $1.value }.prefix(2).map(\.key)
+        if topNouns.count >= 2 {
+            return (topNouns[0], "\(topNouns[0]) & \(topNouns[1])")
+        } else if let first = topNouns.first {
+            return (first, "General \(first)")
+        }
+        return ("General Reference", "Uncategorized Notes")
+    }
+
+    private func renderEntryMarkdown(
+        media: ExtractedReelMedia,
+        synthesis: ReelSynthesis?,
+        cleanVisuals: String,
+        title: String,
+        dateStamp: String,
+        vaultPrefix: String,
+        assignments: [(String, String)]
+    ) -> String {
+        let subLinks = assignments.map { (cat, subcat) in
+            let catSlug = slugify(cat)
+            let subSlug = slugify(subcat)
+            return "[[\(vaultPrefix)/Chapters/\(catSlug)/\(subSlug)|\(subcat)]]"
+        }.joined(separator: ", ")
+
+        let bullets = (synthesis?.keyTakeaways.isEmpty == false)
+            ? synthesis!.keyTakeaways
+            : extractTakeawayBullets(caption: media.caption, transcript: media.transcript, visuals: cleanVisuals)
+        let escapedTitle = title.replacingOccurrences(of: "\"", with: "'")
+        let cleanAuthor = media.author.trimmingCharacters(in: CharacterSet(charactersIn: " @"))
+
+        return """
+        ---
+        title: "\(escapedTitle)"
+        shortcode: "\(media.shortcode)"
+        author: "@\(cleanAuthor)"
+        source_url: "\(media.permalink)"
+        date_saved: "\(dateStamp)"
+        chapters:
+        \(assignments.map { "  - \"\($0.0) / \($0.1)\"" }.joined(separator: "\n"))
+        ---
+
+        # \(title)
+
+        **Source:** [@\(cleanAuthor)](\(media.permalink)) | **Saved:** \(dateStamp)  
+        **Filed Under:** \(subLinks)
+
+        ## Key Takeaways
+        \(bullets.map { "- \($0)" }.joined(separator: "\n"))
+
+        ## Visual Breakdown (SmolVLM2-2.2B)
+        \(cleanVisuals.isEmpty ? "_No visual description generated._" : cleanVisuals)
+
+        ## Spoken Transcript
+        \(media.transcript.isEmpty ? "_No spoken dialogue detected._" : media.transcript)
+
+        ## Original Caption
+        \(media.caption.isEmpty ? "_No caption._" : media.caption)
+        """
+    }
+
+    private struct IndexedEntry {
+        let filenameBase: String
+        let title: String
+        let author: String
+        let dateSaved: String
+        let assignments: [(String, String)]
+    }
+
+    private func rebuildTextbookIndexes(textbookDir: URL, vaultPrefix: String) throws {
+        let fm = FileManager.default
+        let entriesDir = textbookDir.appendingPathComponent("Entries", isDirectory: true)
+        let chaptersDir = textbookDir.appendingPathComponent("Chapters", isDirectory: true)
+        try fm.createDirectory(at: chaptersDir, withIntermediateDirectories: true)
+
+        let entryFiles = (try? fm.contentsOfDirectory(at: entriesDir, includingPropertiesForKeys: nil))?
+            .filter { $0.pathExtension.lowercased() == "md" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent } ?? []
+
+        var parsedEntries: [IndexedEntry] = []
+        var tree: [String: [String: [IndexedEntry]]] = [:]
+
+        for file in entryFiles {
+            guard let content = try? String(contentsOf: file, encoding: .utf8) else { continue }
+            let entry = parseStoredEntry(filename: file.deletingPathExtension().lastPathComponent, content: content)
+            parsedEntries.append(entry)
+            for (cat, sub) in entry.assignments {
+                tree[cat, default: [:]][sub, default: []].append(entry)
+            }
+        }
+
+        let sortedCategories = tree.keys.sorted()
+        var masterLines: [String] = [
+            "# \(vaultPrefix) — Master Index",
+            "",
+            "**Total Entries:** \(parsedEntries.count) | **Chapters:** \(sortedCategories.count)",
+            "",
+            "## Chapters"
+        ]
+
+        for cat in sortedCategories {
+            let catSlug = slugify(cat)
+            let catFolder = chaptersDir.appendingPathComponent(catSlug, isDirectory: true)
+            try fm.createDirectory(at: catFolder, withIntermediateDirectories: true)
+
+            let subs = tree[cat] ?? [:]
+            let sortedSubs = subs.keys.sorted()
+            let totalInCat = sortedSubs.reduce(0) { $0 + (subs[$1]?.count ?? 0) }
+
+            masterLines.append("- [[\(vaultPrefix)/Chapters/\(catSlug)/\(catSlug)|\(cat)]] (\(totalInCat) entries)")
+
+            var chapterLines: [String] = [
+                "# \(cat)",
+                "",
+                "← Back to [[\(vaultPrefix)/00_Master_Index|Master Index]]",
+                "",
+                "## Subchapters"
+            ]
+
+            for sub in sortedSubs {
+                let subSlug = slugify(sub)
+                let entriesInSub = subs[sub] ?? []
+                chapterLines.append("- [[\(vaultPrefix)/Chapters/\(catSlug)/\(subSlug)|\(sub)]] (\(entriesInSub.count) entries)")
+
+                var subLines: [String] = [
+                    "# \(sub)",
+                    "",
+                    "← Back to [[\(vaultPrefix)/Chapters/\(catSlug)/\(catSlug)|\(cat)]] | [[\(vaultPrefix)/00_Master_Index|Master Index]]",
+                    "",
+                    "## Entries (\(entriesInSub.count))"
+                ]
+
+                for item in entriesInSub {
+                    subLines.append("- [[\(vaultPrefix)/Entries/\(item.filenameBase)|\(item.title)]] — `@\(item.author)` (\(item.dateSaved))")
+                }
+
+                let subFile = catFolder.appendingPathComponent("\(subSlug).md")
+                try subLines.joined(separator: "\n").write(to: subFile, atomically: true, encoding: .utf8)
+            }
+
+            let catIndexFile = catFolder.appendingPathComponent("\(catSlug).md")
+            try chapterLines.joined(separator: "\n").write(to: catIndexFile, atomically: true, encoding: .utf8)
+        }
+
+        let masterIndexFile = textbookDir.appendingPathComponent("00_Master_Index.md")
+        try masterLines.joined(separator: "\n").write(to: masterIndexFile, atomically: true, encoding: .utf8)
+    }
+
+    private func parseStoredEntry(filename: String, content: String) -> IndexedEntry {
+        var title = filename
+        var author = "unknown"
+        var dateSaved = ""
+        var assignments: [(String, String)] = []
+
+        for line in content.components(separatedBy: CharacterSet.newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("title:") {
+                title = trimmed.dropFirst(6).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            } else if trimmed.hasPrefix("author:") {
+                author = trimmed.dropFirst(7).trimmingCharacters(in: CharacterSet(charactersIn: " \"'@"))
+            } else if trimmed.hasPrefix("date_saved:") {
+                dateSaved = trimmed.dropFirst(11).trimmingCharacters(in: CharacterSet(charactersIn: " \"'"))
+            } else if trimmed.hasPrefix("- \"") && trimmed.contains(" / ") {
+                let cleaned = trimmed.dropFirst(3).trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+                let parts = cleaned.components(separatedBy: " / ")
+                if parts.count >= 2 {
+                    assignments.append((parts[0], parts[1]))
+                }
+            }
+        }
+
+        if assignments.isEmpty {
+            assignments.append(("99 - Uncategorized", "General Notes"))
+        }
+
+        return IndexedEntry(
+            filenameBase: filename,
+            title: title,
+            author: author,
+            dateSaved: dateSaved,
+            assignments: assignments
+        )
+    }
+
+    private func scanExistingStructure(chaptersDir: URL) -> [String: [String]] {
+        let fm = FileManager.default
+        guard let folders = try? fm.contentsOfDirectory(at: chaptersDir, includingPropertiesForKeys: [.isDirectoryKey]) else {
+            return [:]
+        }
+        var result: [String: [String]] = [:]
+        for folder in folders {
+            let isDir = (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            guard isDir else { continue }
+            let catName = folder.lastPathComponent
+            let files = (try? fm.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+            let subs = files
+                .filter { $0.pathExtension.lowercased() == "md" }
+                .map { $0.deletingPathExtension().lastPathComponent }
+                .filter { $0 != catName }
+            result[catName] = subs
+        }
+        return result
+    }
+
+    private func deriveTitle(caption: String, transcript: String, visuals: String, shortcode: String) -> String {
+        let candidate = [caption, transcript, visuals]
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? "Instagram Reel \(shortcode)"
+
+        let firstSentence = candidate
+            .components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { $0.count >= 8 } ?? candidate
+
+        let words = firstSentence.split(separator: " ").prefix(10)
+        let joined = words.joined(separator: " ")
+        return joined.isEmpty ? "Instagram Reel \(shortcode)" : joined
+    }
+
+    private func extractTakeawayBullets(caption: String, transcript: String, visuals: String) -> [String] {
+        let combined = [caption, transcript, visuals].joined(separator: ". ")
+        let sentences = combined
+            .components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { $0.count >= 25 && $0.count <= 220 }
+
+        let unique = Array(NSOrderedSet(array: sentences)).compactMap { $0 as? String }
+        if unique.isEmpty {
+            return ["Captured from Instagram Reel for visual and audio reference."]
+        }
+        return Array(unique.prefix(4))
+    }
+
+    private func stripNumberPrefix(_ label: String) -> String {
+        label.replacingOccurrences(of: #"^\d+\s*-\s*"#, with: "", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func nextCategoryNumber(existingCategories: [String]) -> Int {
+        let nums = existingCategories.compactMap { cat -> Int? in
+            let prefix = cat.components(separatedBy: " - ").first ?? ""
+            return Int(prefix.trimmingCharacters(in: .whitespaces))
+        }
+        return max(10, (nums.max() ?? 9) + 1)
+    }
+
+    private func slugify(_ input: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        let cleaned = input.components(separatedBy: invalid).joined(separator: " ")
+        return cleaned
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func slugifyFilename(_ input: String) -> String {
+        let base = slugify(input)
+        return String(base.prefix(64)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

@@ -338,7 +338,7 @@ struct SaveReelIntent: AppIntent {
     var destination: String
 
     @MainActor
-    func perform() async throws -> some IntentResult {
+    func perform() async throws -> some IntentResult & ProvidesDialog {
         var components = URLComponents(string: "reeltextbook://save")!
         components.queryItems = [
             URLQueryItem(name: "url", value: reelURL.absoluteString),
@@ -347,7 +347,7 @@ struct SaveReelIntent: AppIntent {
         if let url = components.url {
             await ReelTextbookApp.sharedViewModel.handleIncomingURL(url)
         }
-        return .result()
+        return .result(dialog: "Saved Reel to \(destination) in Obsidian.")
     }
 }
 

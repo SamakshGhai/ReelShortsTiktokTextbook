@@ -16,7 +16,6 @@ final class ObsidianVaultWriter {
     static let defaultTextbookName = "Reel-Textbook"
     private let bookmarkKey = "obsidian_vault_bookmark"
 
-    // Exact 8-chapter, 30-subchapter taxonomy from compile_obsidian_textbook.py
     private static let taxonomy: [(category: String, subcategories: [(name: String, patterns: [String])])] = [
         ("01 - AI Models & Foundation Labs", [
             ("LLMs & Reasoning", [#"\b(claude|gpt-?[45o]|o1|o3|gemini|deepseek|qwen|llama|mistral|grok|sonnet|opus|haiku|reasoning|chain[- ]of[- ]thought|context window)\b"#]),
@@ -76,15 +75,11 @@ final class ObsidianVaultWriter {
         let placements: [(cat: String, subcat: String)]
     }
 
-    // MARK: - Vault Bookmark Persistence (Required by ReelTextbookApp.swift)
+    // MARK: - Vault Bookmark Persistence
 
     func saveVaultBookmark(url: URL) throws {
         let access = url.startAccessingSecurityScopedResource()
-        defer {
-            if access {
-                url.stopAccessingSecurityScopedResource()
-            }
-        }
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
         let bookmarkData = try url.bookmarkData(
             options: .minimalBookmark,
             includingResourceValuesForKeys: nil,
@@ -94,25 +89,19 @@ final class ObsidianVaultWriter {
     }
 
     func resolveVaultURL() -> URL? {
-        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else {
-            return nil
-        }
+        guard let data = UserDefaults.standard.data(forKey: bookmarkKey) else { return nil }
         var isStale = false
         guard let url = try? URL(
             resolvingBookmarkData: data,
             options: [],
             relativeTo: nil,
             bookmarkDataIsStale: &isStale
-        ) else {
-            return nil
-        }
-        if isStale {
-            try? saveVaultBookmark(url: url)
-        }
+        ) else { return nil }
+        if isStale { try? saveVaultBookmark(url: url) }
         return url
     }
 
-    // MARK: - Note Writing API (Required by ReelTextbookApp.swift)
+    // MARK: - Note Writing API
 
     @discardableResult
     func write(note: ProcessedReelNote) throws -> String {
@@ -147,11 +136,7 @@ final class ObsidianVaultWriter {
         account: String = "ios-shortcut"
     ) throws -> String {
         let accessGranted = vaultURL.startAccessingSecurityScopedResource()
-        defer {
-            if accessGranted {
-                vaultURL.stopAccessingSecurityScopedResource()
-            }
-        }
+        defer { if accessGranted { vaultURL.stopAccessingSecurityScopedResource() } }
 
         let textbookPrefix = resolveTextbookPrefix(destination: destination)
         let textbookDir = vaultURL.appendingPathComponent(textbookPrefix, isDirectory: true)
@@ -170,4 +155,333 @@ final class ObsidianVaultWriter {
         let headline = String((firstSentence.isEmpty ? cleanCode : firstSentence).prefix(95))
         let trigger = extractDMTrigger(caption: caption, transcript: transcript)
 
-        let entry = IndexedEntry
+        let entry = IndexedEntry(
+            shortcode: cleanCode,
+            url: reelURL,
+            account: account,
+            headline: headline,
+            trigger: trigger,
+            transcript: transcript.trimmingCharacters(in: .whitespacesAndNewlines),
+            visuals: visualNotes.trimmingCharacters(in: .whitespacesAndNewlines),
+            placements: classifyEntry(headline: headline, caption: caption, transcript: transcript, visuals: visualNotes)
+        )
+
+        let entryFile = entriesDir.appendingPathComponent("\(cleanCode).md")
+        try renderEntryMarkdown(entry, vaultPrefix: textbookPrefix).write(to: entryFile, atomically: true, encoding: .utf8)
+        try rebuildTextbookIndexes(textbookDir: textbookDir, vaultPrefix: textbookPrefix)
+
+        let primary = entry.placements.first
+        return "\(textbookPrefix)/Chapters/\(primary?.cat ?? "08 - Tech News, Macro & Commentary")/\(primary?.subcat ?? "Industry News & Policy")"
+    }
+
+    // MARK: - Classification & Parsing
+
+    private func resolveTextbookPrefix(destination: String) -> String {
+        let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.caseInsensitiveCompare("Auto-Detect") == .orderedSame || trimmed.caseInsensitiveCompare("My Saves") == .orderedSame {
+            return Self.defaultTextbookName
+        }
+        return "\(Self.defaultTextbookName)-\(slugify(trimmed))"
+    }
+
+    private func extractShortcode(from input: String) -> String {
+        if let regex = try? NSRegularExpression(pattern: #"/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)"#),
+           let match = regex.firstMatch(in: input, range: NSRange(input.startIndex..., in: input)),
+           let range = Range(match.range(at: 1), in: input) {
+            return String(input[range])
+        }
+        let cleaned = slugify(input)
+        return cleaned.isEmpty ? String(UUID().uuidString.prefix(11)) : cleaned
+    }
+
+    private func extractDMTrigger(caption: String, transcript: String) -> String {
+        let combined = "\(caption)\n\(transcript)"
+        guard let regex = try? NSRegularExpression(
+            pattern: #"(?:comment|dm|type|reply)\s+["']?([A-Z0-9_-]{2,20})["']?"#,
+            options: [.caseInsensitive]
+        ),
+        let match = regex.firstMatch(in: combined, range: NSRange(combined.startIndex..., in: combined)),
+        let range = Range(match.range(at: 1), in: combined) else {
+            return "None mentioned"
+        }
+        return String(combined[range]).uppercased()
+    }
+
+    private func classifyEntry(headline: String, caption: String, transcript: String, visuals: String) -> [(cat: String, subcat: String)] {
+        let blob = [headline, caption, transcript, String(visuals.prefix(600))]
+            .joined(separator: " ")
+            .lowercased()
+
+        var scored: [(hits: Int, cat: String, subcat: String)] = []
+        let fullRange = NSRange(blob.startIndex..., in: blob)
+
+        for (cat, subcats) in Self.taxonomy {
+            for (subcat, patterns) in subcats {
+                var hits = 0
+                for pat in patterns {
+                    if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
+                        hits += regex.numberOfMatches(in: blob, range: fullRange)
+                    }
+                }
+                if hits > 0 { scored.append((hits, cat, subcat)) }
+            }
+        }
+
+        scored.sort { $0.hits > $1.hits }
+
+        var placements: [(cat: String, subcat: String)] = []
+        var seenCats = Set<String>()
+
+        for (idx, item) in scored.enumerated() {
+            if idx == 0 {
+                placements.append((item.cat, item.subcat))
+                seenCats.insert(item.cat)
+            } else if item.hits >= 2 && !seenCats.contains(item.cat) && placements.count < 3 {
+                placements.append((item.cat, item.subcat))
+                seenCats.insert(item.cat)
+            }
+        }
+
+        if placements.isEmpty {
+            placements.append(("08 - Tech News, Macro & Commentary", "Industry News & Policy"))
+        }
+        return placements
+    }
+
+    // MARK: - Markdown Rendering & Index Rebuilder
+
+    private func renderEntryMarkdown(_ entry: IndexedEntry, vaultPrefix: String) -> String {
+        let catLinks = entry.placements.map { "\"[[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.cat))|\($0.cat)]]\"" }
+        let subcatLinks = entry.placements.map { "\"[[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.subcat))|\($0.subcat)]]\"" }
+        let tags = Array(Set(entry.placements.map { placement -> String in
+            let cPart = placement.cat.components(separatedBy: " - ").last?.lowercased().replacingOccurrences(of: " ", with: "-") ?? "general"
+            let sPart = placement.subcat.lowercased().replacingOccurrences(of: " ", with: "-")
+            return "reel-textbook/\(cPart)/\(sPart)".replacingOccurrences(of: #"[^a-z0-9_/-]"#, with: "", options: .regularExpression)
+        })).sorted()
+
+        let breadcrumbs = entry.placements.map {
+            "[[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.cat))|\($0.cat)]] > [[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.subcat))|\($0.subcat)]]"
+        }.joined(separator: " | ")
+
+        return [
+            "---",
+            "shortcode: \(entry.shortcode)",
+            "url: \(entry.url)",
+            "account: \(entry.account)",
+            "trigger: \"\(entry.trigger.replacingOccurrences(of: "\"", with: ""))\"",
+            "categories: [\(catLinks.joined(separator: ", "))]",
+            "subcategories: [\(subcatLinks.joined(separator: ", "))]",
+            "tags: [\(tags.joined(separator: ", "))]",
+            "---",
+            "",
+            "# \(entry.headline)",
+            "",
+            "- **Instagram:** [\(entry.shortcode)](\(entry.url)) (`\(entry.account)`)",
+            "- **DM / Comment Trigger:** `\(entry.trigger)`",
+            "- **Indexed In:** \(breadcrumbs)",
+            "",
+            "## Spoken Transcript (Whisper)",
+            entry.transcript.isEmpty ? "_No transcript extracted._" : entry.transcript,
+            "",
+            "## On-Screen Visuals & UI (Vision OCR)",
+            entry.visuals.isEmpty ? "_No visual description extracted._" : entry.visuals,
+            ""
+        ].joined(separator: "\n")
+    }
+
+    private func rebuildTextbookIndexes(textbookDir: URL, vaultPrefix: String) throws {
+        let fm = FileManager.default
+        let entriesDir = textbookDir.appendingPathComponent("Entries", isDirectory: true)
+        let chaptersDir = textbookDir.appendingPathComponent("Chapters", isDirectory: true)
+
+        let mdFiles = (try? fm.contentsOfDirectory(at: entriesDir, includingPropertiesForKeys: [.creationDateKey]))?
+            .filter { $0.pathExtension.lowercased() == "md" } ?? []
+
+        var allEntries: [IndexedEntry] = []
+        for file in mdFiles {
+            if let text = try? String(contentsOf: file, encoding: .utf8),
+               let parsed = parseStoredEntry(markdown: text, fallbackCode: file.deletingPathExtension().lastPathComponent) {
+                allEntries.append(parsed)
+            }
+        }
+
+        if fm.fileExists(atPath: chaptersDir.path) {
+            try fm.removeItem(at: chaptersDir)
+        }
+        try fm.createDirectory(at: chaptersDir, withIntermediateDirectories: true)
+
+        var chapterIndex: [String: [String: [IndexedEntry]]] = [:]
+        var triggersIndex: [String: [IndexedEntry]] = [:]
+        var multiPlacedCount = 0
+
+        for entry in allEntries {
+            if entry.placements.count > 1 { multiPlacedCount += 1 }
+            for (cat, subcat) in entry.placements {
+                chapterIndex[cat, default: [:]][subcat, default: []].append(entry)
+            }
+            if !entry.trigger.isEmpty && entry.trigger.lowercased() != "none mentioned" {
+                triggersIndex[entry.trigger.uppercased(), default: []].append(entry)
+            }
+        }
+
+        var masterLines: [String] = [
+            "# Mobile Saved Reels & Carousels — Multi-Indexed Textbook",
+            "",
+            "> **Total Unique Entries:** `\(allEntries.count)` | **Multi-Indexed Cross-References:** `\(multiPlacedCount)` entries span multiple chapters.",
+            "",
+            "## Quick Navigation",
+            "- [[\(vaultPrefix)/01_DM_Keyword_Triggers|DM & Comment Keyword Trigger Directory]]",
+            "",
+            "## Table of Contents (`Category` > `Subcategory`)",
+            ""
+        ]
+
+        for cat in chapterIndex.keys.sorted() {
+            let catSlug = slugify(cat)
+            let catFolder = chaptersDir.appendingPathComponent(catSlug, isDirectory: true)
+            try fm.createDirectory(at: catFolder, withIntermediateDirectories: true)
+
+            let subMap = chapterIndex[cat] ?? [:]
+            let uniqueCount = Set(subMap.values.flatMap { $0.map(\.shortcode) }).count
+            masterLines.append("### [[\(vaultPrefix)/Chapters/\(catSlug)/\(catSlug)|\(cat)]] (\(uniqueCount) unique entries)")
+
+            var catMocLines: [String] = [
+                "# \(cat)",
+                "",
+                "← Back to [[\(vaultPrefix)/00_Master_Index|Master Index]]",
+                "",
+                "## Subchapters",
+                ""
+            ]
+
+            for subcat in subMap.keys.sorted() {
+                let subEntries = subMap[subcat] ?? []
+                let subSlug = slugify(subcat)
+                masterLines.append("- [[\(vaultPrefix)/Chapters/\(catSlug)/\(subSlug)|\(subcat)]] — **\(subEntries.count)** entries")
+                catMocLines.append("- [[\(vaultPrefix)/Chapters/\(catSlug)/\(subSlug)|\(subcat)]] (\(subEntries.count) entries)")
+
+                var subLines: [String] = [
+                    "---",
+                    "category: \"\(cat)\"",
+                    "subcategory: \"\(subcat)\"",
+                    "entry_count: \(subEntries.count)",
+                    "---",
+                    "",
+                    "# \(cat) > \(subcat)",
+                    "",
+                    "← [[\(vaultPrefix)/Chapters/\(catSlug)/\(catSlug)|\(cat)]] | [[\(vaultPrefix)/00_Master_Index|Master Index]]",
+                    "",
+                    "Contains **\(subEntries.count)** indexed entries.",
+                    "",
+                    "---",
+                    ""
+                ]
+
+                for e in subEntries {
+                    let alsoIn = e.placements
+                        .filter { !($0.cat == cat && $0.subcat == subcat) }
+                        .map { "[[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.cat))|\($0.cat)]] > [[\(vaultPrefix)/Chapters/\(slugify($0.cat))/\(slugify($0.subcat))|\($0.subcat)]]" }
+
+                    let safeTitle = e.headline
+                        .replacingOccurrences(of: "|", with: "-")
+                        .replacingOccurrences(of: "[", with: "(")
+                        .replacingOccurrences(of: "]", with: ")")
+
+                    subLines.append("## [[\(vaultPrefix)/Entries/\(e.shortcode)|\(safeTitle)]]")
+                    subLines.append("- **Source:** [\(e.shortcode)](\(e.url)) (`\(e.account)`) | **Trigger:** `\(e.trigger)`")
+                    if !alsoIn.isEmpty {
+                        subLines.append("- **Cross-Indexed In:** \(alsoIn.joined(separator: " | "))")
+                    }
+                    let rawSnippet = (!e.transcript.isEmpty && !e.transcript.hasPrefix("_No ")) ? e.transcript : e.visuals
+                    let cleanSnippet = rawSnippet.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanSnippet.isEmpty && !cleanSnippet.hasPrefix("_No ") {
+                        let clipped = cleanSnippet.count > 320 ? String(cleanSnippet.prefix(317)) + "..." : cleanSnippet
+                        subLines.append("> \(clipped)")
+                    }
+                    subLines.append("")
+                }
+
+                try subLines.joined(separator: "\n")
+                    .write(to: catFolder.appendingPathComponent("\(subSlug).md"), atomically: true, encoding: .utf8)
+            }
+
+            masterLines.append("")
+            try catMocLines.joined(separator: "\n")
+                .write(to: catFolder.appendingPathComponent("\(catSlug).md"), atomically: true, encoding: .utf8)
+        }
+
+        var trigLines: [String] = [
+            "# DM & Comment Keyword Trigger Directory",
+            "",
+            "← Back to [[\(vaultPrefix)/00_Master_Index|Master Index]]",
+            "",
+            "All saved posts that mentioned a specific comment/DM keyword to unlock resources, templates, or repos:",
+            ""
+        ]
+
+        let sortedTriggers = triggersIndex.sorted {
+            if $0.value.count != $1.value.count { return $0.value.count > $1.value.count }
+            return $0.key < $1.key
+        }
+        for (kw, items) in sortedTriggers {
+            trigLines.append("### `\(kw)` (\(items.count))")
+            for e in items {
+                let safeTitle = e.headline
+                    .replacingOccurrences(of: "|", with: "-")
+                    .replacingOccurrences(of: "[", with: "(")
+                    .replacingOccurrences(of: "]", with: ")")
+                trigLines.append("- [[\(vaultPrefix)/Entries/\(e.shortcode)|\(safeTitle)]] — [Open Post](\(e.url)) (`\(e.account)`)")
+            }
+            trigLines.append("")
+        }
+
+        try trigLines.joined(separator: "\n")
+            .write(to: textbookDir.appendingPathComponent("01_DM_Keyword_Triggers.md"), atomically: true, encoding: .utf8)
+        try masterLines.joined(separator: "\n")
+            .write(to: textbookDir.appendingPathComponent("00_Master_Index.md"), atomically: true, encoding: .utf8)
+    }
+
+    private func parseStoredEntry(markdown: String, fallbackCode: String) -> IndexedEntry? {
+        func firstMatch(_ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: [.anchorsMatchLines]),
+                  let m = regex.firstMatch(in: markdown, range: NSRange(markdown.startIndex..., in: markdown)),
+                  let r = Range(m.range(at: 1), in: markdown) else { return nil }
+            return String(markdown[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let code = firstMatch(#"^shortcode:\s*(.+)$"#) ?? fallbackCode
+        let url = firstMatch(#"^url:\s*(.+)$"#) ?? "https://www.instagram.com/reel/\(code)/"
+        let account = firstMatch(#"^account:\s*(.+)$"#) ?? "ios-shortcut"
+        let trigger = firstMatch(#"^trigger:\s*"?([^"\n]+)"?$"#) ?? "None mentioned"
+        let headline = firstMatch(#"^#\s+(.+)$"#) ?? code
+
+        let transcript = extractSection(title: "## Spoken Transcript (Whisper)", from: markdown)
+        let visuals = extractSection(title: "## On-Screen Visuals & UI (Vision OCR)", from: markdown)
+        let placements = classifyEntry(headline: headline, caption: "", transcript: transcript, visuals: visuals)
+
+        return IndexedEntry(
+            shortcode: code,
+            url: url,
+            account: account,
+            headline: headline,
+            trigger: trigger,
+            transcript: transcript,
+            visuals: visuals,
+            placements: placements
+        )
+    }
+
+    private func extractSection(title: String, from text: String) -> String {
+        guard let startRange = text.range(of: title) else { return "" }
+        let after = text[startRange.upperBound...]
+        if let nextHeader = after.range(of: "\n## ") {
+            return String(after[..<nextHeader.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return String(after).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func slugify(_ name: String) -> String {
+        name.replacingOccurrences(of: #"[<>:"/\\|?*]"#, with: "-", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

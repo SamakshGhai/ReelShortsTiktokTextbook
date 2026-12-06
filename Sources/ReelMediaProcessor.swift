@@ -23,17 +23,15 @@ final class ReelMediaProcessor {
         try? await Task.sleep(nanoseconds: UInt64(jitterSeconds * 1_000_000_000))
     }
 
-    func downloadAndExtract(from reelURL: URL) async throws -> ExtractedReelMedia {
+   func downloadAndExtract(from reelURL: URL) async throws -> ExtractedReelMedia {
         // 1. Try public /embed/ endpoint first (avoids login walls without cookies)
         let embedURL = makeEmbedURL(from: reelURL)
         var html = (try? await fetchHTML(from: embedURL)) ?? ""
 
-        // 2. Fallback to standard Reel URL if embed didn't return video metadata
+        // 2. Fallback to standard Reel URL immediately (only pace between multi-Reel batches)
         if extractVideoURL(from: html) == nil {
-            await paceBetweenRequests()
             html = (try? await fetchHTML(from: reelURL)) ?? html
         }
-
         let caption = extractMetaContent(in: html, property: "og:description")
             ?? extractRegexFirstMatch(in: html, pattern: #"class="Caption"[^>]*>(.*?)</div>"#, group: 1)?
                 .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)

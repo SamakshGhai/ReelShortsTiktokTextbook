@@ -4,121 +4,164 @@ import Speech
 import UIKit
 
 struct ExtractedReelMedia {
-    let tempVideoURL: URL
-    let transcript: String
+    let shortcode: String
+    let author: String
     let caption: String
-    let creatorHandle: String?
-    let keyframes: [UIImage]
+    let permalink: String
+    let transcript: String
     let visualDescription: String
+}
 
-    init(
-        tempVideoURL: URL,
-        transcript: String,
-        caption: String,
-        creatorHandle: String?,
-        keyframes: [UIImage],
-        visualDescription: String = ""
-    ) {
-        self.tempVideoURL = tempVideoURL
-        self.transcript = transcript
-        self.caption = caption
-        self.creatorHandle = creatorHandle
-        self.keyframes = keyframes
-        self.visualDescription = visualDescription
+enum ReelProcessorError: LocalizedError {
+    case invalidInstagramURL
+    case missingMediaStream
+    case downloadFailed
+    case transcriptionDenied
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidInstagramURL:
+            return "Could not extract an Instagram Reel or Post shortcode from the provided URL."
+        case .missingMediaStream:
+            return "Could not locate video stream URL for this Reel. Try logging in via the Saved Reels Browser first."
+        case .downloadFailed:
+            return "Failed to download Reel video stream."
+        case .transcriptionDenied:
+            return "Speech recognition permission was denied."
+        }
     }
 }
 
 final class ReelMediaProcessor {
-    private let userAgents = [
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
-        "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1",
-        "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
-    ]
 
-    func paceBetweenRequests() async {
-        let jitterSeconds = Double.random(in: 8.0...16.0)
-        try? await Task.sleep(nanoseconds: UInt64(jitterSeconds * 1_000_000_000))
+    func extractShortcode(from urlString: String) -> String? {
+        let patterns = [
+            #"(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
+               let match = regex.firstMatch(in: urlString, range: NSRange(urlString.startIndex..., in: urlString)),
+               let range = Range(match.range(at: 1), in: urlString) {
+                return String(urlString[range])
+            }
+        }
+        return nil
     }
 
-    func downloadAndExtract(from reelURL: URL, cookieHeader: String? = nil) async throws -> ExtractedReelMedia {
-        let embedURL = makeEmbedURL(from: reelURL)
-        var html = (try? await fetchHTML(from: embedURL, cookieHeader: cookieHeader)) ?? ""
-
-        if extractVideoURL(from: html) == nil {
-            html = (try? await fetchHTML(from: reelURL, cookieHeader: cookieHeader)) ?? html
+    func processReel(
+        urlString: String,
+        cookieHeader: String? = nil,
+        prefetchedCaption: String = "",
+        prefetchedAuthor: String = ""
+    ) async throws -> ExtractedReelMedia {
+        guard let shortcode = extractShortcode(from: urlString) else {
+            throw ReelProcessorError.invalidInstagramURL
         }
+        let cleanPermalink = "https://www.instagram.com/reel/\(shortcode)/"
 
-        let caption = extractMetaContent(in: html, property: "og:description")
-            ?? extractRegexFirstMatch(in: html, pattern: #"class="Caption"[^>]*>(.*?)</div>"#, group: 1)?
-                .replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            ?? "Saved Instagram Reel"
-
-        let handle = extractHandle(from: caption) ?? extractHandle(from: html)
-        let videoURLString = extractVideoURL(from: html)
-
-        let tempFile = FileManager.default.temporaryDirectory
-            .appendingPathComponent("reel_\(UUID().uuidString).mp4")
+        let meta = try await resolveInstagramMetadata(
+            shortcode: shortcode,
+            cookieHeader: cookieHeader,
+            fallbackAuthor: prefetchedAuthor,
+            fallbackCaption: prefetchedCaption
+        )
 
         var transcript = ""
-        var frames: [UIImage] = []
         var visualDescription = ""
 
-        if let videoURLString, let directVideoURL = URL(string: videoURLString) {
-            let downloadedTemp = try await BackgroundDownloadManager.shared.downloadFile(from: directVideoURL)
-            try? FileManager.default.removeItem(at: tempFile)
-            try FileManager.default.moveItem(at: downloadedTemp, to: tempFile)
+        if let videoURL = meta.videoURL {
+            let (tempFile, _) = try await URLSession.shared.download(from: videoURL)
+            defer { try? FileManager.default.removeItem(at: tempFile) }
 
-            transcript = (try? await transcribeAudio(from: tempFile)) ?? ""
-            frames = await extractKeyframes(from: tempFile, count: 4, maxWidth: 768)
-            visualDescription = await SmolVLM2Engine.shared.describeKeyframes(frames)
+            let mp4URL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("\(shortcode)_\(UUID().uuidString).mp4")
+            try FileManager.default.moveItem(at: tempFile, to: mp4URL)
+            defer { try? FileManager.default.removeItem(at: mp4URL) }
+
+            transcript = (try? await transcribeAudio(from: mp4URL)) ?? ""
+            let frames = await extractKeyframes(from: mp4URL, count: 4, maxWidth: 768)
+            let taxonomy = ObsidianVaultWriter().existingTaxonomyPromptString()
+            visualDescription = await SmolVLM2Engine.shared.describeKeyframes(
+                frames,
+                caption: meta.caption,
+                transcript: transcript,
+                taxonomyContext: taxonomy
+            )
         } else {
-            FileManager.default.createFile(atPath: tempFile.path, contents: Data())
+            throw ReelProcessorError.missingMediaStream
         }
 
         return ExtractedReelMedia(
-            tempVideoURL: tempFile,
+            shortcode: shortcode,
+            author: meta.author,
+            caption: meta.caption,
+            permalink: cleanPermalink,
             transcript: transcript,
-            caption: caption,
-            creatorHandle: handle,
-            keyframes: frames,
             visualDescription: visualDescription
         )
     }
 
-    func cleanupTempFile(at url: URL) {
-        try? FileManager.default.removeItem(at: url)
+    private struct ResolvedMetadata {
+        let author: String
+        let caption: String
+        let videoURL: URL?
     }
 
-    private func fetchHTML(from url: URL, cookieHeader: String?) async throws -> String {
-        var request = URLRequest(url: url)
-        request.setValue(userAgents.randomElement() ?? userAgents[0], forHTTPHeaderField: "User-Agent")
-        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
-        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
+    private func resolveInstagramMetadata(
+        shortcode: String,
+        cookieHeader: String?,
+        fallbackAuthor: String,
+        fallbackCaption: String
+    ) async throws -> ResolvedMetadata {
+        let embedURL = URL(string: "https://www.instagram.com/p/\(shortcode)/embed/captioned/")!
+        var req = URLRequest(url: embedURL)
+        req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         if let cookieHeader, !cookieHeader.isEmpty {
-            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
         }
-        let (data, _) = try await URLSession.shared.data(for: request)
-        return String(data: data, encoding: .utf8) ?? ""
-    }
 
-    private func makeEmbedURL(from url: URL) -> URL {
-        var clean = url.absoluteString.components(separatedBy: "?").first ?? url.absoluteString
-        if !clean.hasSuffix("/") { clean += "/" }
-        return URL(string: clean + "embed/") ?? url
-    }
+        let (data, _) = try await URLSession.shared.data(for: req)
+        let html = String(data: data, encoding: .utf8) ?? ""
 
-    private func extractVideoURL(from html: String) -> String? {
-        if let ogVideo = extractMetaContent(in: html, property: "og:video") {
-            return ogVideo.replacingOccurrences(of: "&amp;", with: "&")
+        let extractedAuthor = firstMatch(in: html, pattern: #"class="UsernameText"[^>]*>([^<]+)<"#)
+            ?? firstMatch(in: html, pattern: #""owner"\s*:\s*\{\s*"username"\s*:\s*"([^"]+)""#)
+            ?? (fallbackAuthor.isEmpty ? "instagram_creator" : fallbackAuthor)
+
+        let rawCaption = firstMatch(in: html, pattern: #"class="Caption"[^>]*>(.*?)<div class="CaptionComments""#)
+            ?? firstMatch(in: html, pattern: #""caption"\s*:\s*"([^"]+)""#)
+            ?? fallbackCaption
+
+        let cleanCaption = stripHTML(rawCaption)
+            .replacingOccurrences(of: extractedAuthor, with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var videoURLString = firstMatch(in: html, pattern: #""video_url"\s*:\s*"([^"]+)""#)
+            ?? firstMatch(in: html, pattern: #"<video[^>]+src="([^"]+)""#)
+
+        if videoURLString == nil {
+            let pageURL = URL(string: "https://www.instagram.com/reel/\(shortcode)/")!
+            var pageReq = URLRequest(url: pageURL)
+            pageReq.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+            if let cookieHeader, !cookieHeader.isEmpty {
+                pageReq.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+            }
+            if let (pageData, _) = try? await URLSession.shared.data(for: pageReq),
+               let pageHTML = String(data: pageData, encoding: .utf8) {
+                videoURLString = firstMatch(in: pageHTML, pattern: #""video_url"\s*:\s*"([^"]+)""#)
+                    ?? firstMatch(in: pageHTML, pattern: #"property="og:video"\s+content="([^"]+)""#)
+            }
         }
-        if let rawMP4 = extractRegexFirstMatch(in: html, pattern: #"https://[^"\\]+\.mp4[^"\\]*"#) {
-            return rawMP4
-                .replacingOccurrences(of: "\\u0026", with: "&")
-                .replacingOccurrences(of: "\\/", with: "/")
-                .replacingOccurrences(of: "&amp;", with: "&")
-        }
-        return nil
+
+        let unescapedVideo = videoURLString?
+            .replacingOccurrences(of: #"\/"#, with: "/")
+            .replacingOccurrences(of: #"\u0026"#, with: "&")
+            .replacingOccurrences(of: "&amp;", with: "&")
+
+        return ResolvedMetadata(
+            author: extractedAuthor.trimmingCharacters(in: .whitespacesAndNewlines),
+            caption: cleanCaption.isEmpty ? fallbackCaption : cleanCaption,
+            videoURL: unescapedVideo.flatMap { URL(string: $0) }
+        )
     }
 
     private func transcribeAudio(from videoURL: URL) async throws -> String {
@@ -127,18 +170,32 @@ final class ReelMediaProcessor {
                 continuation.resume(returning: status)
             }
         }
-        guard authStatus == .authorized, let recognizer = SFSpeechRecognizer(), recognizer.isAvailable else {
+        guard authStatus == .authorized else {
+            throw ReelProcessorError.transcriptionDenied
+        }
+
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")),
+              recognizer.isAvailable else {
             return ""
         }
 
         let request = SFSpeechURLRecognitionRequest(url: videoURL)
-        request.requiresOnDeviceRecognition = true
+        request.shouldReportPartialResults = false
+        if recognizer.supportsOnDeviceRecognition {
+            request.requiresOnDeviceRecognition = true
+        }
 
         return try await withCheckedThrowingContinuation { continuation in
+            var didResume = false
             recognizer.recognitionTask(with: request) { result, error in
+                if didResume { return }
                 if let error {
+                    didResume = true
                     continuation.resume(throwing: error)
-                } else if let result, result.isFinal {
+                    return
+                }
+                if let result, result.isFinal {
+                    didResume = true
                     continuation.resume(returning: result.bestTranscription.formattedString)
                 }
             }
@@ -147,48 +204,43 @@ final class ReelMediaProcessor {
 
     private func extractKeyframes(from videoURL: URL, count: Int, maxWidth: CGFloat) async -> [UIImage] {
         let asset = AVURLAsset(url: videoURL)
-        guard let duration = try? await asset.load(.duration), duration.seconds > 0 else { return [] }
+        guard let duration = try? await asset.load(.duration) else { return [] }
+        let totalSeconds = CMTimeGetSeconds(duration)
+        guard totalSeconds.isFinite && totalSeconds > 0.2 else { return [] }
+
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
-        generator.maximumSize = CGSize(width: maxWidth, height: maxWidth * 2)
+        generator.maximumSize = CGSize(width: maxWidth, height: maxWidth)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.2, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
 
-        var images: [UIImage] = []
+        var frames: [UIImage] = []
         for i in 0..<count {
-            let fraction = Double(i + 1) / Double(count + 1)
-            let time = CMTime(seconds: duration.seconds * fraction, preferredTimescale: 600)
-            if let cgImage = try? await generator.image(at: time).image {
-                images.append(downscale(UIImage(cgImage: cgImage), maxWidth: maxWidth))
+            let fraction = (Double(i) + 0.5) / Double(count)
+            let time = CMTime(seconds: totalSeconds * fraction, preferredTimescale: 600)
+            if let (cgImage, _) = try? await generator.image(at: time) {
+                frames.append(UIImage(cgImage: cgImage))
             }
         }
-        return images
+        return frames
     }
 
-    private func downscale(_ image: UIImage, maxWidth: CGFloat) -> UIImage {
-        let size = image.size
-        guard size.width > maxWidth, size.width > 0 else { return image }
-        let scale = maxWidth / size.width
-        let targetSize = CGSize(width: floor(size.width * scale), height: floor(size.height * scale))
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
-        return renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
+    private func firstMatch(in text: String, pattern: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators, .caseInsensitive]),
+              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+              match.numberOfRanges > 1,
+              let range = Range(match.range(at: 1), in: text) else {
+            return nil
         }
+        return String(text[range])
     }
 
-    private func extractMetaContent(in html: String, property: String) -> String? {
-        let pattern = #"<meta[^>]+property=["']\#(property)["'][^>]+content=["']([^"']+)["']"#
-        return extractRegexFirstMatch(in: html, pattern: pattern, group: 1)
-    }
-
-    private func extractHandle(from text: String) -> String? {
-        extractRegexFirstMatch(in: text, pattern: #"@[A-Za-z0-9._]+"#)
-    }
-
-    private func extractRegexFirstMatch(in text: String, pattern: String, group: Int = 0) -> String? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.dotMatchesLineSeparators]) else { return nil }
-        let range = NSRange(text.startIndex..., in: text)
-        guard let match = regex.firstMatch(in: text, range: range),
-              match.numberOfRanges > group,
-              let swiftRange = Range(match.range(at: group), in: text) else { return nil }
-        return String(text[swiftRange])
+    private func stripHTML(_ html: String) -> String {
+        html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }

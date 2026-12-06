@@ -20,6 +20,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
                 await ReelTextbookApp.sharedViewModel.handleBackgroundProcessingTask(processingTask)
             }
         }
+        _ = BackgroundDownloadManager.shared
         return true
     }
 
@@ -332,7 +333,7 @@ struct SaveReelIntent: AppIntent {
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "Reel URL")
-    var reelURL: URL
+    var reelURL: String
 
     @Parameter(title: "Destination", default: "Auto-Detect")
     var destination: String
@@ -341,7 +342,7 @@ struct SaveReelIntent: AppIntent {
     func perform() async throws -> some IntentResult & ProvidesDialog {
         var components = URLComponents(string: "reeltextbook://save")!
         components.queryItems = [
-            URLQueryItem(name: "url", value: reelURL.absoluteString),
+            URLQueryItem(name: "url", value: reelURL),
             URLQueryItem(name: "dest", value: destination)
         ]
         if let url = components.url {

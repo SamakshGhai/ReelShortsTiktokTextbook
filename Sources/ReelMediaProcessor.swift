@@ -10,6 +10,22 @@ struct ExtractedReelMedia {
     let creatorHandle: String?
     let keyframes: [UIImage]
     let visualDescription: String
+
+    init(
+        tempVideoURL: URL,
+        transcript: String,
+        caption: String,
+        creatorHandle: String?,
+        keyframes: [UIImage],
+        visualDescription: String = ""
+    ) {
+        self.tempVideoURL = tempVideoURL
+        self.transcript = transcript
+        self.caption = caption
+        self.creatorHandle = creatorHandle
+        self.keyframes = keyframes
+        self.visualDescription = visualDescription
+    }
 }
 
 final class ReelMediaProcessor {
@@ -25,11 +41,9 @@ final class ReelMediaProcessor {
     }
 
     func downloadAndExtract(from reelURL: URL, cookieHeader: String? = nil) async throws -> ExtractedReelMedia {
-        // 1. Try public /embed/ endpoint first
         let embedURL = makeEmbedURL(from: reelURL)
         var html = (try? await fetchHTML(from: embedURL, cookieHeader: cookieHeader)) ?? ""
 
-        // 2. Fallback to standard Reel URL (with authenticated cookies if provided)
         if extractVideoURL(from: html) == nil {
             html = (try? await fetchHTML(from: reelURL, cookieHeader: cookieHeader)) ?? html
         }

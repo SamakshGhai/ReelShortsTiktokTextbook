@@ -3,15 +3,23 @@ import Vision
 import UIKit
 
 struct ReelSynthesis {
+    let media: ExtractedReelMedia
     let title: String
     let creator: String
     let onScreenText: String
     let keyTakeaways: [String]
+    let sourceURL: URL
+    let destination: DestinationTarget
 }
 
 final class SequentialInferenceEngine {
 
-    func synthesize(media: ExtractedReelMedia, forcedCreator: String? = nil) async -> ReelSynthesis {
+    func analyze(
+        media: ExtractedReelMedia,
+        sourceURL: URL,
+        destination: DestinationTarget,
+        forcedCreator: String? = nil
+    ) async -> ReelSynthesis {
         let onScreenText = extractOnScreenText(from: media.keyframes)
         let creator = forcedCreator ?? media.creatorHandle
 
@@ -45,11 +53,18 @@ final class SequentialInferenceEngine {
             : Array(unique.prefix(4))
 
         return ReelSynthesis(
+            media: media,
             title: title,
             creator: creator,
             onScreenText: onScreenText,
-            keyTakeaways: takeaways
+            keyTakeaways: takeaways,
+            sourceURL: sourceURL,
+            destination: destination
         )
+    }
+
+    func unloadModel() async {
+        // SmolVLM2Engine allocates and frees its Metal context per inference batch
     }
 
     private func extractOnScreenText(from images: [UIImage]) -> String {

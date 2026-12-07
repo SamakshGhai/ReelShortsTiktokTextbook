@@ -62,7 +62,7 @@ final class SavedReelsBrowserController: ObservableObject {
     func scrapeVisibleSavedURLs(limit: Int = 25) async -> [URL] {
         let js = """
         (() => {
-            const links = Array.from(document.querySelectorAll('a[href*="/reel/"], a[href*="/p/"]'));
+            const links = Array.from(document.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
             const seen = new Set();
             const out = [];
             for (const a of links) {
@@ -82,7 +82,7 @@ final class SavedReelsBrowserController: ObservableObject {
     func scrapeVisibleCreatorReelURLs(limit: Int = 15) async -> [URL] {
         let js = """
         (() => {
-            const links = Array.from(document.querySelectorAll('a[href*="/reel/"], a[href*="/p/"]'));
+            const links = Array.from(document.querySelectorAll('a[href*="/reel/"], a[href*="/reels/"], a[href*="/p/"]'));
             const seen = new Set();
             const out = [];
             for (const a of links) {
@@ -99,8 +99,10 @@ final class SavedReelsBrowserController: ObservableObject {
         return rawList.prefix(limit).compactMap { URL(string: $0) }
     }
 
-    /// Stage 3 Bulk Grid Unsave: taps "Select", checks only the shortcodes confirmed saved in Obsidian, and clicks "Unsave"
-    func bulkUnsaveOnGrid(savedShortcodes: [String]) async -> String {
+    /// Pure browser CSS/DOM unsave:
+    /// 1. Tries grid "Select" -> `a[href*="/${code}/"]` -> "Unsave" -> `[role="dialog"] button`
+    /// 2. If "Select" isn't shown on mobile, opens each saved Reel and clicks `svg[aria-label="Remove"]`
+    func bulkUnsaveOnGrid(savedShortcodes: [String], returnToUsername: String = "") async -> String {
         guard !savedShortcodes.isEmpty else { return "No saved shortcodes to unsave." }
         let codesJSON = (try? String(data: JSONEncoder().encode(savedShortcodes), encoding: .utf8)) ?? "[]"
 
@@ -115,51 +117,81 @@ final class SavedReelsBrowserController: ObservableObject {
         })();
         """
         let clickedSelect = (try? await webView.evaluateJavaScript(clickSelectJS) as? Bool) ?? false
-        guard clickedSelect else {
-            return "Could not find 'Select' button on Saved grid (ensure you are on /saved/all-posts/)."
-        }
 
-        try? await Task.sleep(nanoseconds: 1_200_000_000)
+        if clickedSelect {
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
 
-        let checkTilesJS = """
-        (() => {
-            const codes = \(codesJSON);
-            let checked = 0;
-            for (const code of codes) {
-                const link = document.querySelector(`a[href*="/reel/${code}/"], a[href*="/p/${code}/"]`);
-                if (link) {
-                    link.scrollIntoView({ block: 'center' });
-                    link.click();
-                    checked++;
+            let checkTilesJS = """
+            (() => {
+                const codes = \(codesJSON);
+                let checked = 0;
+                for (const code of codes) {
+                    const link = document.querySelector(`a[href*="/${code}/"]`);
+                    if (link) {
+                        link.scrollIntoView({ block: 'center' });
+                        link.click();
+                        checked++;
+                    }
+                }
+                return checked;
+            })();
+            """
+            let checkedCount = (try? await webView.evaluateJavaScript(checkTilesJS) as? Int) ?? 0
+
+            if checkedCount > 0 {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+
+                let confirmUnsaveJS = """
+                (() => {
+                    const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+                    const unsaveBar = btns.find(b => (b.innerText || '').trim().toLowerCase().startsWith('unsave'));
+                    if (!unsaveBar) return 'no_bar';
+                    unsaveBar.click();
+                    setTimeout(() => {
+                        const dialogBtns = Array.from(document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"]'));
+                        const confirmBtn = dialogBtns.find(b => (b.innerText || '').trim().toLowerCase() === 'unsave');
+                        if (confirmBtn) confirmBtn.click();
+                    }, 600);
+                    return 'triggered';
+                })();
+                """
+                let result = (try? await webView.evaluateJavaScript(confirmUnsaveJS) as? String) ?? "failed"
+                if result == "triggered" {
+                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                    return "Bulk Unsave completed on grid for \(checkedCount) post(s)."
                 }
             }
-            return checked;
-        })();
-        """
-        let checkedCount = (try? await webView.evaluateJavaScript(checkTilesJS) as? Int) ?? 0
-        guard checkedCount > 0 else {
-            return "No matching thumbnails found on grid to select."
         }
 
-        try? await Task.sleep(nanoseconds: 1_200_000_000)
-
-        let confirmUnsaveJS = """
+        // Mobile fallback: navigate to each saved post and click the bookmark icon CSS selector
+        let clickBookmarkJS = """
         (() => {
-            const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
-            const unsaveBar = btns.find(b => (b.innerText || '').trim().toLowerCase().startsWith('unsave'));
-            if (!unsaveBar) return 'no_bar';
-            unsaveBar.click();
-            setTimeout(() => {
-                const dialogBtns = Array.from(document.querySelectorAll('[role="dialog"] button, [role="dialog"] [role="button"]'));
-                const confirmBtn = dialogBtns.find(b => (b.innerText || '').trim().toLowerCase() === 'unsave');
-                if (confirmBtn) confirmBtn.click();
-            }, 600);
-            return 'triggered';
+            const removeIcon = document.querySelector('svg[aria-label="Remove"], svg[aria-label="Unsave"]');
+            if (!removeIcon) return false;
+            const clickable = removeIcon.closest('button, [role="button"]') || removeIcon.parentElement;
+            if (!clickable) return false;
+            clickable.click();
+            return true;
         })();
         """
-        let result = (try? await webView.evaluateJavaScript(confirmUnsaveJS) as? String) ?? "failed"
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
-        return "Bulk Unsave \(result) for \(checkedCount) post(s)."
+
+        var unsavedCount = 0
+        for code in savedShortcodes {
+            guard let postURL = URL(string: "https://www.instagram.com/reel/\(code)/") else { continue }
+            webView.load(URLRequest(url: postURL))
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
+
+            let clicked = (try? await webView.evaluateJavaScript(clickBookmarkJS) as? Bool) ?? false
+            if clicked {
+                unsavedCount += 1
+                try? await Task.sleep(nanoseconds: 900_000_000)
+            }
+        }
+
+        if !returnToUsername.isEmpty {
+            loadSavedGrid(username: returnToUsername)
+        }
+        return "Unsaved \(unsavedCount)/\(savedShortcodes.count) post(s) via browser bookmark selector."
     }
 
     static func cleanHandle(_ raw: String) -> String {
@@ -235,8 +267,11 @@ struct SavedReelsSyncSheet: View {
                             destination: textbookName
                         )
                         if autoUnsaveAfterSave && !savedCodes.isEmpty {
-                            browser.statusText = "Saved \(savedCodes.count) to Obsidian. Running bulk grid unsave..."
-                            let unsaveMsg = await browser.bulkUnsaveOnGrid(savedShortcodes: savedCodes)
+                            browser.statusText = "Saved \(savedCodes.count) to Obsidian. Unsaving via browser..."
+                            let unsaveMsg = await browser.bulkUnsaveOnGrid(
+                                savedShortcodes: savedCodes,
+                                returnToUsername: ownUsername
+                            )
                             browser.statusText = unsaveMsg
                             vm.log(unsaveMsg)
                         } else {

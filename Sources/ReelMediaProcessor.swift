@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Speech
 import UIKit
+import WebKit
 
 struct ExtractedReelMedia {
     let shortcode: String
@@ -104,9 +105,18 @@ final class ReelMediaProcessor {
         }
         let cleanPermalink = "https://www.instagram.com/reel/\(shortcode)/"
 
+        // Reuse cookies from WKWebsiteDataStore.default() when called from Shortcut or Telegram
+        var activeCookies = cookieHeader
+        if activeCookies == nil || activeCookies?.isEmpty == true {
+            let stored = await WebViewReelHook.sharedInstagramCookieHeader()
+            if !stored.isEmpty {
+                activeCookies = stored
+            }
+        }
+
         let meta = try await resolveInstagramMetadata(
             shortcode: shortcode,
-            cookieHeader: cookieHeader,
+            cookieHeader: activeCookies,
             fallbackAuthor: prefetchedAuthor,
             fallbackCaption: prefetchedCaption
         )
@@ -164,7 +174,7 @@ final class ReelMediaProcessor {
         var resolvedCaption = fallbackCaption
         var resolvedVideoURL: URL?
 
-        // Strategy 1: Authenticated Private v1 Media Info API (when WebView cookies exist)
+        // Strategy 1: Authenticated Private v1 Media Info API
         if let cookieHeader, !cookieHeader.isEmpty, let mediaId = shortcodeToMediaID(shortcode) {
             if let v1 = await fetchViaPrivateMediaInfo(mediaId: mediaId, cookieHeader: cookieHeader) {
                 if !v1.author.isEmpty { resolvedAuthor = v1.author }
@@ -231,6 +241,20 @@ final class ReelMediaProcessor {
                     .replacingOccurrences(of: #"\u0026"#, with: "&")
                     .replacingOccurrences(of: "&amp;", with: "&")
                 resolvedVideoURL = unescaped.flatMap { URL(string: $0) }
+            }
+        }
+
+        // Strategy 4: Authenticated WKWebView Network/DOM Hook (bypasses GraphQL/SSR blocks)
+        if resolvedVideoURL == nil {
+            let hook = await WebViewReelHook()
+            if let extracted = try? await hook.extract(shortcode: shortcode) {
+                resolvedVideoURL = extracted.videoURL
+                if resolvedAuthor.isEmpty && !extracted.author.isEmpty {
+                    resolvedAuthor = extracted.author
+                }
+                if resolvedCaption.isEmpty && !extracted.caption.isEmpty {
+                    resolvedCaption = extracted.caption
+                }
             }
         }
 
@@ -417,4 +441,252 @@ final class ReelMediaProcessor {
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
+}
+
+// MARK: - Authenticated WKWebView Fallback Extractor
+
+@MainActor
+private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+    struct ResultPayload {
+        let videoURL: URL
+        let caption: String
+        let author: String
+    }
+
+    private var webView: WKWebView?
+    private var continuation: CheckedContinuation<ResultPayload, Error>?
+    private var timeoutTask: Task<Void, Never>?
+    private var capturedVideoURL: URL?
+    private var capturedCaption: String = ""
+    private var capturedAuthor: String = ""
+
+    static func sharedInstagramCookieHeader() async -> String {
+        let cookies = await WKWebsiteDataStore.default().httpCookieStore.allCookies()
+        return cookies
+            .filter { $0.domain.contains("instagram.com") }
+            .map { "\($0.name)=\($0.value)" }
+            .joined(separator: "; ")
+    }
+
+    func extract(shortcode: String, timeoutSeconds: TimeInterval = 18) async throws -> ResultPayload {
+        guard let url = URL(string: "https://www.instagram.com/reel/\(shortcode)/") else {
+            throw ReelProcessorError.invalidInstagramURL
+        }
+
+        cleanup()
+        capturedVideoURL = nil
+        capturedCaption = ""
+        capturedAuthor = ""
+
+        return try await withCheckedThrowingContinuation { continuation in
+            self.continuation = continuation
+
+            let config = WKWebViewConfiguration()
+            config.websiteDataStore = .default()
+            config.allowsInlineMediaPlayback = true
+            config.mediaTypesRequiringUserActionForPlayback = .all
+
+            let contentController = WKUserContentController()
+            contentController.add(self, name: "reelStreamHook")
+
+            let hookScript = WKUserScript(
+                source: Self.interceptorJS,
+                injectionTime: .atDocumentStart,
+                forMainFrameOnly: false
+            )
+            contentController.addUserScript(hookScript)
+            config.userContentController = contentController
+
+            let wv = WKWebView(frame: CGRect(x: 0, y: 0, width: 390, height: 844), configuration: config)
+            wv.navigationDelegate = self
+            wv.customUserAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
+            self.webView = wv
+
+            timeoutTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                await self?.handleTimeout()
+            }
+
+            wv.load(URLRequest(url: url))
+        }
+    }
+
+    nonisolated func userContentController(
+        _ userContentController: WKUserContentController,
+        didReceive message: WKScriptMessage
+    ) {
+        guard message.name == "reelStreamHook",
+              let body = message.body as? [String: Any] else { return }
+
+        Task { @MainActor [weak self] in
+            self?.handleHookPayload(body)
+        }
+    }
+
+    private func handleHookPayload(_ body: [String: Any]) {
+        if let caption = body["caption"] as? String, !caption.isEmpty, capturedCaption.isEmpty {
+            capturedCaption = caption
+        }
+        if let author = body["author"] as? String, !author.isEmpty, capturedAuthor.isEmpty {
+            capturedAuthor = author
+        }
+
+        if let urlString = body["videoURL"] as? String,
+           let url = URL(string: urlString),
+           !urlString.hasPrefix("blob:") {
+            capturedVideoURL = url
+            finish(with: .success(ResultPayload(
+                videoURL: url,
+                caption: capturedCaption,
+                author: capturedAuthor
+            )))
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let currentURL = webView.url?.absoluteString,
+           currentURL.contains("/accounts/login") {
+            finish(with: .failure(ReelProcessorError.missingMediaStream))
+            return
+        }
+
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let self, self.continuation != nil else { return }
+            _ = try? await webView.evaluateJavaScript("if (window.__scanReelDOM) { window.__scanReelDOM(); }")
+        }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finish(with: .failure(error))
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finish(with: .failure(error))
+    }
+
+    private func handleTimeout() {
+        if let videoURL = capturedVideoURL {
+            finish(with: .success(ResultPayload(
+                videoURL: videoURL,
+                caption: capturedCaption,
+                author: capturedAuthor
+            )))
+        } else {
+            finish(with: .failure(ReelProcessorError.missingMediaStream))
+        }
+    }
+
+    private func finish(with result: Result<ResultPayload, Error>) {
+        guard let continuation else { return }
+        self.continuation = nil
+        cleanup()
+        continuation.resume(with: result)
+    }
+
+    private func cleanup() {
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        webView?.stopLoading()
+        webView?.configuration.userContentController.removeScriptMessageHandler(forName: "reelStreamHook")
+        webView?.navigationDelegate = nil
+        webView = nil
+    }
+
+    private static let interceptorJS = """
+    (function() {
+        if (window.__reelHookInstalled) return;
+        window.__reelHookInstalled = true;
+
+        function postResult(videoURL, caption, author) {
+            if (!videoURL || videoURL.startsWith('blob:')) return;
+            try {
+                window.webkit.messageHandlers.reelStreamHook.postMessage({
+                    videoURL: videoURL.replace(/\\\\u0026/g, '&').replace(/\\\\\\//g, '/'),
+                    caption: caption || '',
+                    author: author || ''
+                });
+            } catch (_) {}
+        }
+
+        function scanObject(obj, depth) {
+            if (!obj || typeof obj !== 'object' || depth > 14) return null;
+
+            if (Array.isArray(obj.video_versions) && obj.video_versions.length > 0) {
+                const best = obj.video_versions[0];
+                if (best && typeof best.url === 'string') {
+                    const cap = obj.caption && typeof obj.caption.text === 'string' ? obj.caption.text : '';
+                    const usr = obj.user && typeof obj.user.username === 'string' ? obj.user.username : '';
+                    return { videoURL: best.url, caption: cap, author: usr };
+                }
+            }
+
+            if (typeof obj.video_url === 'string' && obj.video_url.includes('.mp4')) {
+                const usr = obj.owner && typeof obj.owner.username === 'string' ? obj.owner.username : '';
+                return { videoURL: obj.video_url, caption: '', author: usr };
+            }
+
+            if (Array.isArray(obj)) {
+                for (let i = 0; i < obj.length; i++) {
+                    const found = scanObject(obj[i], depth + 1);
+                    if (found) return found;
+                }
+            } else {
+                for (const key of Object.keys(obj)) {
+                    const found = scanObject(obj[key], depth + 1);
+                    if (found) return found;
+                }
+            }
+            return null;
+        }
+
+        function inspectText(text) {
+            if (!text || (!text.includes('video_versions') && !text.includes('video_url'))) return;
+            try {
+                const parsed = JSON.parse(text);
+                const found = scanObject(parsed, 0);
+                if (found) postResult(found.videoURL, found.caption, found.author);
+            } catch (_) {
+                const match = text.match(/"url"\\s*:\\s*"(https:[^"]+\\.mp4[^"]*)"/);
+                if (match && match[1]) postResult(match[1], '', '');
+            }
+        }
+
+        const origFetch = window.fetch;
+        window.fetch = async function(...args) {
+            const response = await origFetch.apply(this, args);
+            try {
+                const clone = response.clone();
+                clone.text().then(inspectText).catch(() => {});
+            } catch (_) {}
+            return response;
+        };
+
+        const origOpen = XMLHttpRequest.prototype.open;
+        const origSend = XMLHttpRequest.prototype.send;
+        XMLHttpRequest.prototype.open = function(method, url) {
+            this.__hookURL = url;
+            return origOpen.apply(this, arguments);
+        };
+        XMLHttpRequest.prototype.send = function() {
+            this.addEventListener('load', function() {
+                try {
+                    if (typeof this.responseText === 'string') inspectText(this.responseText);
+                } catch (_) {}
+            });
+            return origSend.apply(this, arguments);
+        };
+
+        window.__scanReelDOM = function() {
+            const scripts = document.querySelectorAll('script[type="application/json"]');
+            for (const s of scripts) {
+                inspectText(s.textContent);
+            }
+            const ogVideo = document.querySelector('meta[property="og:video"]');
+            if (ogVideo && ogVideo.content) postResult(ogVideo.content, '', '');
+            const videoEl = document.querySelector('video');
+            if (videoEl && videoEl.src && !videoEl.src.startsWith('blob:')) postResult(videoEl.src, '', '');
+        };
+    })();
+    """
 }

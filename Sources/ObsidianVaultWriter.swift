@@ -94,6 +94,9 @@ final class ObsidianVaultWriter {
     ]
 
     func saveVaultBookmark(url: URL) throws {
+        let didStart = url.startAccessingSecurityScopedResource()
+        defer { if didStart { url.stopAccessingSecurityScopedResource() } }
+
         let data = try url.bookmarkData(
             options: .minimalBookmark,
             includingResourceValuesForKeys: nil,
@@ -182,14 +185,14 @@ final class ObsidianVaultWriter {
         let didStart = vaultRoot.startAccessingSecurityScopedResource()
         defer { if didStart { vaultRoot.stopAccessingSecurityScopedResource() } }
 
-        let fm = FileManager.default
         let vaultPrefix = resolveTextbookPrefix(destination: destination)
         let textbookDir = vaultRoot.appendingPathComponent(vaultPrefix, isDirectory: true)
         let chaptersDir = textbookDir.appendingPathComponent("Chapters", isDirectory: true)
         let entriesDir = textbookDir.appendingPathComponent("Entries", isDirectory: true)
 
-        try fm.createDirectory(at: chaptersDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: entriesDir, withIntermediateDirectories: true)
+        try ensureDirectory(textbookDir)
+        try ensureDirectory(chaptersDir)
+        try ensureDirectory(entriesDir)
 
         let existingStructure = scanExistingStructure(chaptersDir: chaptersDir)
         let parsed = parseAndStripVLMHeaders(from: media.visualDescription)
@@ -223,7 +226,7 @@ final class ObsidianVaultWriter {
             vaultPrefix: vaultPrefix,
             assignments: assignments
         )
-        try markdown.write(to: entryURL, atomically: true, encoding: .utf8)
+        try coordinatedWrite(markdown, to: entryURL)
 
         if rebuildIndexesAfter {
             try rebuildTextbookIndexes(textbookDir: textbookDir, vaultPrefix: vaultPrefix)
@@ -244,6 +247,44 @@ final class ObsidianVaultWriter {
         try rebuildTextbookIndexes(textbookDir: textbookDir, vaultPrefix: vaultPrefix)
     }
 
+    /// Creates directories step-by-step using NSFileCoordinator so iCloud Drive / Files provider grants write access cleanly
+    private func ensureDirectory(_ dirURL: URL) throws {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: dirURL.path, isDirectory: &isDir), isDir.boolValue {
+            return
+        }
+
+        var coordError: NSError?
+        var writeError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: dirURL, options: .forMerging, error: &coordError) { targetURL in
+            do {
+                try fm.createDirectory(at: targetURL, withIntermediateDirectories: true, attributes: nil)
+            } catch {
+                writeError = error
+            }
+        }
+        if let writeError { throw writeError }
+        if let coordError { throw coordError }
+    }
+
+    private func coordinatedWrite(_ text: String, to fileURL: URL) throws {
+        var coordError: NSError?
+        var writeError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: fileURL, options: .forReplacing, error: &coordError) { targetURL in
+            do {
+                try text.write(to: targetURL, atomically: true, encoding: .utf8)
+            } catch {
+                writeError = error
+            }
+        }
+        if let writeError { throw writeError }
+        if let coordError { throw coordError }
+    }
+
+    /// Formats custom textbook names (e.g. "test" -> "Test-Textbook") so they match MyInstagramSaves-Textbook
     private func resolveTextbookPrefix(destination: String) -> String {
         let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty
@@ -256,7 +297,12 @@ final class ObsidianVaultWriter {
             let cleanUser = slugify(String(trimmed.dropFirst()))
             return "Reel-Textbook-\(cleanUser)"
         }
-        return slugify(trimmed)
+        let cleaned = slugify(trimmed)
+        if cleaned.lowercased().hasSuffix("-textbook") || cleaned.lowercased().hasPrefix("reel-textbook") {
+            return cleaned
+        }
+        let capitalized = cleaned.prefix(1).uppercased() + cleaned.dropFirst()
+        return "\(capitalized)-Textbook"
     }
 
     private func parseAndStripVLMHeaders(from rawVisuals: String) -> (category: String?, subcategory: String?, cleanVisuals: String) {
@@ -461,7 +507,7 @@ final class ObsidianVaultWriter {
         let fm = FileManager.default
         let entriesDir = textbookDir.appendingPathComponent("Entries", isDirectory: true)
         let chaptersDir = textbookDir.appendingPathComponent("Chapters", isDirectory: true)
-        try fm.createDirectory(at: chaptersDir, withIntermediateDirectories: true)
+        try ensureDirectory(chaptersDir)
 
         let entryFiles = (try? fm.contentsOfDirectory(at: entriesDir, includingPropertiesForKeys: nil))?
             .filter { $0.pathExtension.lowercased() == "md" }
@@ -491,7 +537,7 @@ final class ObsidianVaultWriter {
         for cat in sortedCategories {
             let catSlug = slugify(cat)
             let catFolder = chaptersDir.appendingPathComponent(catSlug, isDirectory: true)
-            try fm.createDirectory(at: catFolder, withIntermediateDirectories: true)
+            try ensureDirectory(catFolder)
 
             let subs = tree[cat] ?? [:]
             let sortedSubs = subs.keys.sorted()
@@ -525,15 +571,15 @@ final class ObsidianVaultWriter {
                 }
 
                 let subFile = catFolder.appendingPathComponent("\(subSlug).md")
-                try subLines.joined(separator: "\n").write(to: subFile, atomically: true, encoding: .utf8)
+                try coordinatedWrite(subLines.joined(separator: "\n"), to: subFile)
             }
 
             let catIndexFile = catFolder.appendingPathComponent("\(catSlug).md")
-            try chapterLines.joined(separator: "\n").write(to: catIndexFile, atomically: true, encoding: .utf8)
+            try coordinatedWrite(chapterLines.joined(separator: "\n"), to: catIndexFile)
         }
 
         let masterIndexFile = textbookDir.appendingPathComponent("00_Master_Index.md")
-        try masterLines.joined(separator: "\n").write(to: masterIndexFile, atomically: true, encoding: .utf8)
+        try coordinatedWrite(masterLines.joined(separator: "\n"), to: masterIndexFile)
     }
 
     private func parseStoredEntry(filename: String, content: String) -> IndexedEntry {

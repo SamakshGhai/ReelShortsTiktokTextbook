@@ -4,7 +4,7 @@ import WebKit
 @MainActor
 final class SavedReelsBrowserController: ObservableObject {
     let webView: WKWebView
-    @Published var statusText: String = "Log in if needed, then navigate to your Saved Posts grid."
+    @Published var statusText: String = "Log in if needed, then scroll to load posts."
     @Published var isRunning: Bool = false
 
     init() {
@@ -16,12 +16,37 @@ final class SavedReelsBrowserController: ObservableObject {
     }
 
     func loadSavedGrid(username: String) {
-        let clean = username.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "@", with: "")
+        let clean = Self.cleanHandle(username)
         let target = clean.isEmpty
             ? "https://www.instagram.com/"
             : "https://www.instagram.com/\(clean)/saved/all-posts/"
         if let url = URL(string: target) {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    func loadCreatorReelsGrid(username: String) {
+        let clean = Self.cleanHandle(username)
+        let target = clean.isEmpty
+            ? "https://www.instagram.com/"
+            : "https://www.instagram.com/\(clean)/reels/"
+        if let url = URL(string: target) {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    func clearInstagramCookiesAndReloadLogin() async {
+        let store = webView.configuration.websiteDataStore
+        let cookies = await store.httpCookieStore.allCookies()
+        for cookie in cookies where cookie.domain.contains("instagram.com") {
+            await store.httpCookieStore.deleteCookie(cookie)
+        }
+        let records = await store.dataRecords(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes())
+        for record in records where record.displayName.contains("instagram") {
+            await store.removeData(ofTypes: record.dataTypes, for: [record])
+        }
+        statusText = "Cleared Instagram session. Log in with your desired account."
+        if let url = URL(string: "https://www.instagram.com/accounts/login/") {
             webView.load(URLRequest(url: url))
         }
     }
@@ -54,12 +79,31 @@ final class SavedReelsBrowserController: ObservableObject {
         return rawList.prefix(limit).compactMap { URL(string: $0) }
     }
 
+    func scrapeVisibleCreatorReelURLs(limit: Int = 15) async -> [URL] {
+        let js = """
+        (() => {
+            const links = Array.from(document.querySelectorAll('a[href*="/reel/"], a[href*="/p/"]'));
+            const seen = new Set();
+            const out = [];
+            for (const a of links) {
+                const href = a.href.split('?')[0];
+                if (!seen.has(href)) {
+                    seen.add(href);
+                    out.push(href);
+                }
+            }
+            return out;
+        })();
+        """
+        guard let rawList = try? await webView.evaluateJavaScript(js) as? [String] else { return [] }
+        return rawList.prefix(limit).compactMap { URL(string: $0) }
+    }
+
     /// Stage 3 Bulk Grid Unsave: taps "Select", checks only the shortcodes confirmed saved in Obsidian, and clicks "Unsave"
     func bulkUnsaveOnGrid(savedShortcodes: [String]) async -> String {
         guard !savedShortcodes.isEmpty else { return "No saved shortcodes to unsave." }
         let codesJSON = (try? String(data: JSONEncoder().encode(savedShortcodes), encoding: .utf8)) ?? "[]"
 
-        // Step 1: Click top-right "Select" button on Saved grid
         let clickSelectJS = """
         (() => {
             const candidates = Array.from(document.querySelectorAll('button, [role="button"], span, div'));
@@ -77,7 +121,6 @@ final class SavedReelsBrowserController: ObservableObject {
 
         try? await Task.sleep(nanoseconds: 1_200_000_000)
 
-        // Step 2: Select each verified shortcode tile
         let checkTilesJS = """
         (() => {
             const codes = \(codesJSON);
@@ -100,7 +143,6 @@ final class SavedReelsBrowserController: ObservableObject {
 
         try? await Task.sleep(nanoseconds: 1_200_000_000)
 
-        // Step 3: Click bottom "Unsave" bar and confirm dialog
         let confirmUnsaveJS = """
         (() => {
             const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
@@ -118,6 +160,13 @@ final class SavedReelsBrowserController: ObservableObject {
         let result = (try? await webView.evaluateJavaScript(confirmUnsaveJS) as? String) ?? "failed"
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         return "Bulk Unsave \(result) for \(checkedCount) post(s)."
+    }
+
+    static func cleanHandle(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "https://www.instagram.com/", with: "")
+            .replacingOccurrences(of: "https://instagram.com/", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/@"))
     }
 }
 
@@ -156,6 +205,8 @@ struct SavedReelsSyncSheet: View {
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .textFieldStyle(.roundedBorder)
+                    Stepper("Max \(batchLimit)", value: $batchLimit, in: 1...30)
+                        .fixedSize()
                     Toggle("Auto-Unsave", isOn: $autoUnsaveAfterSave)
                         .labelsHidden()
                     Text("Unsave")
@@ -203,12 +254,120 @@ struct SavedReelsSyncSheet: View {
             .navigationTitle("Saved Reels Sync & Unsave")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Switch Account") {
+                        Task { await browser.clearInstagramCookiesAndReloadLogin() }
+                    }
+                    .font(.caption)
+                    .disabled(browser.isRunning)
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Done") { dismiss() }
                 }
             }
             .onAppear {
                 browser.loadSavedGrid(username: ownUsername)
+            }
+        }
+    }
+}
+
+struct CreatorReelsSyncSheet: View {
+    @ObservedObject var vm: PipelineViewModel
+    @StateObject private var browser = SavedReelsBrowserController()
+    @State var creatorHandle: String
+    @State private var batchLimit: Int = 10
+    @Environment(\.dismiss) private var dismiss
+
+    private var cleanHandle: String {
+        SavedReelsBrowserController.cleanHandle(creatorHandle)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 8) {
+                HStack {
+                    TextField("Creator username (e.g. @username)", text: $creatorHandle)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .textFieldStyle(.roundedBorder)
+                    Button("Load Reels") {
+                        vm.creatorHandleInput = creatorHandle
+                        browser.loadCreatorReelsGrid(username: creatorHandle)
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.horizontal)
+
+                HStack {
+                    Text("Target: Reel-Textbook-\(cleanHandle.isEmpty ? "creator" : cleanHandle)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Stepper("Max \(batchLimit)", value: $batchLimit, in: 1...25)
+                        .fixedSize()
+                }
+                .padding(.horizontal)
+
+                Text(browser.statusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal)
+
+                WebViewWrapper(webView: browser.webView)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                Button {
+                    Task {
+                        let targetUser = cleanHandle
+                        guard !targetUser.isEmpty else {
+                            browser.statusText = "Enter a creator username first."
+                            return
+                        }
+                        browser.isRunning = true
+                        defer { browser.isRunning = false }
+
+                        let urls = await browser.scrapeVisibleCreatorReelURLs(limit: batchLimit)
+                        let cookies = await browser.currentCookieHeader()
+                        guard !urls.isEmpty else {
+                            browser.statusText = "No Reels visible yet—scroll down on the creator's Reels tab first."
+                            return
+                        }
+
+                        browser.statusText = "Compiling \(urls.count) visible Reels into Reel-Textbook-\(targetUser)..."
+                        let savedCount = await vm.compileAuthenticatedCreatorReels(
+                            urls: urls,
+                            handle: targetUser,
+                            cookieHeader: cookies
+                        )
+                        browser.statusText = "Done! Saved \(savedCount)/\(urls.count) Reels to Reel-Textbook-\(targetUser)."
+                    }
+                } label: {
+                    Text(browser.isRunning ? "Compiling & Running SmolVLM2-2.2B..." : "Compile Visible Creator Reels")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(browser.isRunning || cleanHandle.isEmpty)
+                .padding()
+            }
+            .navigationTitle("Creator Textbook Browser")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Switch Account") {
+                        Task { await browser.clearInstagramCookiesAndReloadLogin() }
+                    }
+                    .font(.caption)
+                    .disabled(browser.isRunning)
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear {
+                browser.statusText = "Scroll the creator's Reels tab naturally, then tap Compile (burner account recommended)."
+                browser.loadCreatorReelsGrid(username: creatorHandle)
             }
         }
     }

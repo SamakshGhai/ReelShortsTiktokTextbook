@@ -45,6 +45,7 @@ final class PipelineViewModel: ObservableObject {
     @Published var isProcessing: Bool = false
     @Published var showFolderPicker: Bool = false
     @Published var showSavedBrowserSheet: Bool = false
+    @Published var showCreatorBrowserSheet: Bool = false
     @Published var smolVLMReady: Bool = false
     @Published var isDownloadingModel: Bool = false
     @Published var queue: [QueuedReelItem] = []
@@ -245,7 +246,11 @@ final class PipelineViewModel: ObservableObject {
                     await processBatchQueue(destinationLabel: "Auto-Detect", poller: poller)
                 }
             } else if trimmed.hasPrefix("@") {
-                await compileCreator(handle: trimmed, notifyChatId: msg.chat.id, poller: poller)
+                creatorHandleInput = trimmed
+                await poller.sendMessage(
+                    chatId: msg.chat.id,
+                    text: "Prefilled \(trimmed). Open ReelTextbook → Creator Reels Browser to scroll & compile safely with your authenticated session."
+                )
             } else if let url = extractFirstURL(in: trimmed) {
                 customDestinations[url.absoluteString] = "Auto-Detect"
                 if !queue.contains(where: { $0.url == url }) {
@@ -262,6 +267,7 @@ final class PipelineViewModel: ObservableObject {
     func processBatchQueue(destinationLabel: String = "Auto-Detect", poller: TelegramPoller? = nil) async {
         guard !isProcessing, !queue.isEmpty else { return }
         isProcessing = true
+        UIApplication.shared.isIdleTimerDisabled = true
 
         var bgTask: UIBackgroundTaskIdentifier = .invalid
         bgTask = UIApplication.shared.beginBackgroundTask(withName: "ReelBatchProcess") {
@@ -270,6 +276,7 @@ final class PipelineViewModel: ObservableObject {
         }
         defer {
             isProcessing = false
+            UIApplication.shared.isIdleTimerDisabled = false
             if bgTask != .invalid { UIApplication.shared.endBackgroundTask(bgTask) }
         }
 
@@ -288,7 +295,10 @@ final class PipelineViewModel: ObservableObject {
             let itemDest = customDestinations.removeValue(forKey: item.url.absoluteString) ?? destinationLabel
             log("Processing [\(index + 1)/\(items.count)] \(item.url.lastPathComponent) → \(itemDest)...")
             do {
-                let media = try await processor.downloadAndExtract(from: item.url)
+                let media = try await processor.downloadAndExtract(
+                    from: item.url,
+                    taxonomyDestination: itemDest
+                )
                 defer { processor.cleanupTempFile(at: media.tempVideoURL) }
 
                 let note = await inference.analyze(media: media, sourceURL: item.url, destination: item.destination)
@@ -320,7 +330,11 @@ final class PipelineViewModel: ObservableObject {
     func syncAuthenticatedSavedReels(urls: [URL], cookieHeader: String, destination: String) async -> [String] {
         guard !urls.isEmpty else { return [] }
         isProcessing = true
-        defer { isProcessing = false }
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            isProcessing = false
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
 
         let processor = ReelMediaProcessor()
         var savedShortcodes: [String] = []
@@ -332,7 +346,11 @@ final class PipelineViewModel: ObservableObject {
             }
             log("Saved Sync [\(index + 1)/\(urls.count)] \(url.lastPathComponent)...")
             do {
-                let media = try await processor.downloadAndExtract(from: url, cookieHeader: cookieHeader)
+                let media = try await processor.downloadAndExtract(
+                    from: url,
+                    cookieHeader: cookieHeader,
+                    taxonomyDestination: destination
+                )
                 defer { processor.cleanupTempFile(at: media.tempVideoURL) }
 
                 let note = await inference.analyze(media: media, sourceURL: url, destination: .autoDetect)
@@ -353,47 +371,60 @@ final class PipelineViewModel: ObservableObject {
         return savedShortcodes
     }
 
-    // MARK: - Creator Username Batch Compiler
+    // MARK: - Authenticated Creator Textbook Sync (WKWebView DOM + Session Cookies)
 
-    func compileCreator(handle: String, notifyChatId: Int64? = nil, poller: TelegramPoller? = nil) async {
-        let normalizedHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "https://www.instagram.com/", with: "")
-            .replacingOccurrences(of: "https://instagram.com/", with: "")
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/@"))
+    @discardableResult
+    func compileAuthenticatedCreatorReels(urls: [URL], handle: String, cookieHeader: String) async -> Int {
+        let normalizedHandle = ProfileReelsCrawler.normalizeHandle(handle)
+        guard !normalizedHandle.isEmpty, !urls.isEmpty else { return 0 }
+
         let atHandle = "@\(normalizedHandle)"
+        isProcessing = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            isProcessing = false
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
 
-        let crawler = ProfileReelsCrawler()
         let processor = ReelMediaProcessor()
-        log("Crawling Reels for \(atHandle)...")
+        var savedCount = 0
 
-        do {
-            let urls = try await crawler.fetchRecentReelURLs(for: atHandle)
-            log("Found \(urls.count) Reels for \(atHandle).")
-            for (index, url) in urls.enumerated() {
-                if index > 0 {
-                    log("Anti-rate-limit pause (8–16s)...")
-                    await processor.paceBetweenRequests()
-                }
-                let media = try await processor.downloadAndExtract(from: url)
+        for (index, url) in urls.enumerated() {
+            if index > 0 {
+                log("Anti-rate-limit pause (8–16s)...")
+                await processor.paceBetweenRequests()
+            }
+            log("Creator Sync [\(index + 1)/\(urls.count)] \(url.lastPathComponent) → Reel-Textbook-\(normalizedHandle)...")
+            do {
+                let media = try await processor.downloadAndExtract(
+                    from: url,
+                    cookieHeader: cookieHeader,
+                    prefetchedAuthor: normalizedHandle,
+                    taxonomyDestination: atHandle
+                )
                 defer { processor.cleanupTempFile(at: media.tempVideoURL) }
 
-                let note = await inference.analyze(media: media, sourceURL: url, destination: .personB, forcedCreator: atHandle)
+                let note = await inference.analyze(
+                    media: media,
+                    sourceURL: url,
+                    destination: .personB,
+                    forcedCreator: atHandle
+                )
                 let savedPath = try writer.write(
                     note: note,
                     destinationOverride: atHandle,
                     visualNotesOverride: media.visualDescription,
                     accountOverride: atHandle
                 )
-                log("[\(index + 1)/\(urls.count)] Saved → \(savedPath)")
+                savedCount += 1
+                log("Saved → \(savedPath)")
+            } catch {
+                log("Skipped \(url.lastPathComponent): \(error.localizedDescription)")
             }
-            await inference.unloadModel()
-            log("Completed Creator Textbook: Reel-Textbook-\(normalizedHandle)")
-            if let chatId = notifyChatId, let poller {
-                await poller.sendMessage(chatId: chatId, text: "Finished compiling \(urls.count) Reels into Reel-Textbook-\(normalizedHandle)/")
-            }
-        } catch {
-            log("Creator crawl failed: \(error.localizedDescription)")
         }
+        await inference.unloadModel()
+        log("Completed Creator Textbook: Reel-Textbook-\(normalizedHandle) (\(savedCount)/\(urls.count) saved)")
+        return savedCount
     }
 
     private func extractFirstURL(in text: String) -> URL? {
@@ -485,15 +516,14 @@ struct ReelTextbookApp: App {
                         .disabled(vm.isProcessing)
                     }
 
-                    Section("4. Compile Full Creator Textbook") {
+                    Section("4. Compile Creator Textbook (Authenticated Browser)") {
                         TextField("Enter creator username (e.g. @username)", text: $vm.creatorHandleInput)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        Button("Fetch & Compile All Creator Posts") {
-                            let handle = vm.creatorHandleInput
-                            Task { await vm.compileCreator(handle: handle) }
+                        Button("Open Creator Reels Browser") {
+                            vm.showCreatorBrowserSheet = true
                         }
-                        .disabled(vm.isProcessing || vm.creatorHandleInput.isEmpty)
+                        .disabled(vm.isProcessing)
                     }
 
                     Section("5. Live Queue & Optional Telegram Bot") {
@@ -537,6 +567,9 @@ struct ReelTextbookApp: App {
                 }
                 .sheet(isPresented: $vm.showSavedBrowserSheet) {
                     SavedReelsSyncSheet(vm: vm)
+                }
+                .sheet(isPresented: $vm.showCreatorBrowserSheet) {
+                    CreatorReelsSyncSheet(vm: vm, creatorHandle: vm.creatorHandleInput)
                 }
                 .fileImporter(
                     isPresented: $vm.showFolderPicker,

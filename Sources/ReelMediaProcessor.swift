@@ -1,6 +1,7 @@
 import Foundation
 import AVFoundation
 import Speech
+import Vision
 import UIKit
 import WebKit
 
@@ -105,7 +106,6 @@ final class ReelMediaProcessor {
         }
         let cleanPermalink = "https://www.instagram.com/reel/\(shortcode)/"
 
-        // Reuse cookies from WKWebsiteDataStore.default() when called from Shortcut or Telegram
         var activeCookies = cookieHeader
         if activeCookies == nil || activeCookies?.isEmpty == true {
             let stored = await WebViewReelHook.sharedInstagramCookieHeader()
@@ -137,14 +137,23 @@ final class ReelMediaProcessor {
         try FileManager.default.moveItem(at: tempFile, to: mp4URL)
 
         let transcript = (try? await transcribeAudio(from: mp4URL)) ?? ""
-        let frames = await extractKeyframes(from: mp4URL, count: 4, maxWidth: 768)
+        let frames = await extractKeyframes(from: mp4URL, count: 6, maxWidth: 1024)
+        let onScreenText = await extractOnScreenText(from: frames)
+
         let taxonomy = ObsidianVaultWriter().existingTaxonomyPromptString(destination: taxonomyDestination)
-        let visualDescription = await SmolVLM2Engine.shared.describeKeyframes(
+        let rawVLMOutput = await SmolVLM2Engine.shared.describeKeyframes(
             frames,
             caption: meta.caption,
             transcript: transcript,
+            onScreenText: onScreenText,
             taxonomyContext: taxonomy
         )
+
+        // Append OCR text block so untouched ObsidianVaultWriter renders it automatically
+        var combinedVisuals = rawVLMOutput
+        if !onScreenText.isEmpty {
+            combinedVisuals += "\n\n### On-Screen Text (OCR)\n\(onScreenText)"
+        }
 
         return ExtractedReelMedia(
             shortcode: shortcode,
@@ -152,10 +161,44 @@ final class ReelMediaProcessor {
             caption: meta.caption,
             permalink: cleanPermalink,
             transcript: transcript,
-            visualDescription: visualDescription,
+            visualDescription: combinedVisuals,
             keyframes: frames,
             tempVideoURL: mp4URL
         )
+    }
+
+    private func extractOnScreenText(from frames: [UIImage]) async -> String {
+        guard !frames.isEmpty else { return "" }
+        return await Task.detached(priority: .userInitiated) {
+            var seenLines = Set<String>()
+            var orderedLines: [String] = []
+
+            for frame in frames {
+                guard let cgImage = frame.cgImage else { continue }
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                request.usesLanguageCorrection = true
+
+                let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+                try? handler.perform([request])
+
+                let observations = request.results ?? []
+                for obs in observations {
+                    guard let candidate = obs.topCandidates(1).first,
+                          candidate.confidence >= 0.45 else { continue }
+                    let cleaned = candidate.string
+                        .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard cleaned.count >= 2 else { continue }
+                    let key = cleaned.lowercased()
+                    if !seenLines.contains(key) {
+                        seenLines.insert(key)
+                        orderedLines.append(cleaned)
+                    }
+                }
+            }
+            return orderedLines.joined(separator: "\n")
+        }.value
     }
 
     private struct ResolvedMetadata {
@@ -174,7 +217,6 @@ final class ReelMediaProcessor {
         var resolvedCaption = fallbackCaption
         var resolvedVideoURL: URL?
 
-        // Strategy 1: Authenticated Private v1 Media Info API
         if let cookieHeader, !cookieHeader.isEmpty, let mediaId = shortcodeToMediaID(shortcode) {
             if let v1 = await fetchViaPrivateMediaInfo(mediaId: mediaId, cookieHeader: cookieHeader) {
                 if !v1.author.isEmpty { resolvedAuthor = v1.author }
@@ -183,7 +225,6 @@ final class ReelMediaProcessor {
             }
         }
 
-        // Strategy 2: Web GraphQL Polaris Query
         if resolvedVideoURL == nil {
             if let gql = await fetchViaGraphQL(shortcode: shortcode, cookieHeader: cookieHeader) {
                 if !gql.author.isEmpty { resolvedAuthor = gql.author }
@@ -192,7 +233,6 @@ final class ReelMediaProcessor {
             }
         }
 
-        // Strategy 3: Embed Captioned + Reel Page HTML Fallback
         if resolvedVideoURL == nil {
             let embedURL = URL(string: "https://www.instagram.com/p/\(shortcode)/embed/captioned/")!
             var req = URLRequest(url: embedURL)
@@ -244,7 +284,6 @@ final class ReelMediaProcessor {
             }
         }
 
-        // Strategy 4: Authenticated WKWebView Network/DOM Hook (bypasses GraphQL/SSR blocks)
         if resolvedVideoURL == nil {
             let hook = await WebViewReelHook()
             if let extracted = try? await hook.extract(shortcode: shortcode) {

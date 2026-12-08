@@ -62,6 +62,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
         _ images: [UIImage],
         caption: String = "",
         transcript: String = "",
+        onScreenText: String = "",
         taxonomyContext: String = ""
     ) async -> String {
         guard !images.isEmpty else { return "" }
@@ -80,6 +81,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
                 images: batch,
                 caption: caption,
                 transcript: transcript,
+                onScreenText: onScreenText,
                 taxonomyContext: taxonomyContext,
                 includeClassification: includeClassification
             ), !text.isEmpty {
@@ -98,6 +100,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
         images: [UIImage],
         caption: String,
         transcript: String,
+        onScreenText: String,
         taxonomyContext: String,
         includeClassification: Bool
     ) -> String? {
@@ -148,31 +151,35 @@ final class SmolVLM2Engine: @unchecked Sendable {
         let imageMarkers = Array(repeating: marker, count: bitmaps.count).joined(separator: "\n")
 
         let cleanCaption = String(caption.prefix(350)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanTranscript = String(transcript.prefix(450)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTranscript = String(transcript.prefix(400)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanOCR = String(onScreenText.prefix(500)).trimmingCharacters(in: .whitespacesAndNewlines)
 
         let prompt: String
         if includeClassification {
             prompt = """
             <|im_start|>User:\(imageMarkers)
             Caption: \(cleanCaption.isEmpty ? "None" : cleanCaption)
-            Spoken Transcript: \(cleanTranscript.isEmpty ? "None" : cleanTranscript)
+            Spoken Transcript: \(cleanTranscript.isEmpty ? "None (Silent / Visual-Only Video)" : cleanTranscript)
+            On-Screen OCR Text: \(cleanOCR.isEmpty ? "None" : cleanOCR)
             Existing Textbook Chapters:
             \(taxonomyContext.isEmpty ? "None yet" : taxonomyContext)
 
-            Classify the PRIMARY subject of this video strictly. Do NOT guess AI or Tech unless the video is genuinely about software, AI, or hardware.
-            - If an existing Chapter and Subchapter above accurately match the primary subject, use their exact names.
-            - Otherwise, create a concise, accurate Chapter and Subchapter for the true topic (e.g., Fitness & Strength Training, Cooking & Nutrition, Automotive, Personal Finance, Software Engineering).
+            Instructions:
+            1. Classify the PRIMARY subject strictly (do NOT guess AI/Tech unless genuinely about software, AI, or hardware). Reuse an exact Chapter & Subchapter above if it fits, or create an accurate new one.
+            2. Extract dense, concrete MICRO-DETAILS applicable to this video's domain—especially if there is no spoken audio: exact numbers, counts, measurements/dimensions, settings/parameters, ingredients/macros, steps/sequences, part/tool names, UI labels, code syntax, formulas, prices, or visual techniques shown in the frames.
+            3. List any unlinked external resources mentioned or shown on screen (GitHub repos, open-source libraries, SaaS tools, apps, AI models, websites, books, research papers, or specific products).
 
-            Reply in this exact 3-line format:
+            Reply in this exact format:
             CATEGORY: <Chapter Name>
             SUBCATEGORY: <Subchapter Name>
-            VISUALS: <concrete description of what is shown, actions, tools/equipment, UI, and visible text><end_of_utterance>
+            VISUALS: <detailed breakdown of actions, step-by-step mechanics, and all concrete micro-details/specs/numbers/labels seen in the frames>
+            RESOURCES: <comma-separated list of Name (type: github/tool/app/model/book/product/website), or None><end_of_utterance>
             Assistant:
             """
         } else {
             prompt = """
             <|im_start|>User:\(imageMarkers)
-            Describe clearly and concretely what is happening in these subsequent frames: identify specific objects, actions, tools/equipment, UI screens, and any visible text.<end_of_utterance>
+            Extract every concrete micro-detail and step progression visible in these subsequent frames: exact counts, measurements, settings/values, ingredients, UI menus, code/commands, part names, labels, and specific actions. Also note any additional GitHub repos, tools, apps, or named products shown.<end_of_utterance>
             Assistant:
             """
         }
@@ -217,7 +224,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
         defer { llama_batch_free(batch) }
 
         var outputBytes: [CChar] = []
-        let maxNewTokens = includeClassification ? 320 : 220
+        let maxNewTokens = includeClassification ? 420 : 280
 
         for _ in 0..<maxNewTokens {
             let token = llama_sampler_sample(sampler, lctx, -1)

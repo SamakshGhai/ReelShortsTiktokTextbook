@@ -1,0 +1,102 @@
+workflows:
+  build-unsigned-ipa:
+    name: Build Unsigned iOS IPA (With GPU / LlamaSwift)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Generate Xcode Project (if project.yml exists)
+        script: |
+          if [ -f "project.yml" ]; then
+            brew install xcodegen
+            xcodegen generate
+          fi
+      - name: Build Unsigned iOS App
+        script: |
+          xcodebuild \
+            -scheme ReelTextbook \
+            -destination 'generic/platform=iOS' \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+      - name: Package Unsigned IPA
+        script: |
+          mkdir -p Payload
+          APP_PATH=$(find build/Build/Products -name "ReelTextbook.app" | head -n 1)
+          cp -r "$APP_PATH" Payload/
+          zip -r ReelTextbook.ipa Payload
+    artifacts:
+      - ReelTextbook.ipa
+
+  ios-simulator:
+    name: Build & Screenshot iOS Simulator
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Strip Device-Only LlamaSwift for Simulator
+        script: |
+          python3 - << 'EOF'
+          import glob, os, re
+
+          for path in glob.glob("**/project.yml", recursive=True):
+              lines = open(path).readlines()
+              out = []
+              skip_indent = None
+              for line in lines:
+                  stripped = line.lstrip(" ")
+                  indent = len(line) - len(stripped)
+                  if skip_indent is not None:
+                      if stripped == "" or indent > skip_indent:
+                          continue
+                      skip_indent = None
+                  if re.match(r"^(-\s*package:\s*llama\.swift|llama\.swift\s*:)", stripped):
+                      skip_indent = indent
+                      continue
+                  if "LlamaSwift" in line or "llama.swift" in line:
+                      continue
+                  out.append(line)
+
+              text = "".join(out)
+              text = re.sub(r"(?m)^([ \t]*dependencies:\s*)$(?![ \t]*\n\1[ \t]+-)", r"\1 []", text)
+              text = re.sub(r"(?m)^([ \t]*packages:\s*)$(?![ \t]*\n\1[ \t]+\S)", r"\1 {}", text)
+              open(path, "w").write(text)
+
+          for path in glob.glob("**/*.pbxproj", recursive=True) + glob.glob("**/Package.resolved", recursive=True):
+              if os.path.isfile(path):
+                  lines = [l for l in open(path) if "LlamaSwift" not in l and "llama.swift" not in l]
+                  open(path, "w").writelines(lines)
+          EOF
+
+          if [ -f "project.yml" ]; then
+            brew install xcodegen
+            xcodegen generate
+          fi
+      - name: Boot Simulator & Capture Screenshot
+        script: |
+          xcrun simctl list > /dev/null
+          UDID=$(xcrun simctl list devices available | grep "iPhone 16 Pro" | head -n 1 | grep -oE "[A-F0-9-]{36}")
+          xcrun simctl boot "$UDID"
+
+          xcodebuild \
+            -scheme ReelTextbook \
+            -destination "id=$UDID" \
+            -configuration Debug \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          APP_PATH=$(find build/Build/Products -name "ReelTextbook.app" | head -n 1)
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
+
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl launch "$UDID" "$BUNDLE_ID"
+          sleep 5
+          xcrun simctl io "$UDID" screenshot simulator-home.png
+    artifacts:
+      - simulator-home.png

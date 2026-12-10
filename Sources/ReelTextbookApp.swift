@@ -40,12 +40,19 @@ final class PipelineViewModel: ObservableObject {
 
     @Published var linkedVaultName: String = "Not Linked"
     @Published var creatorHandleInput: String = ""
-    @Published var statusLog: [String] = ["Ready (SmolVLM2-2.2B + Dynamic Textbook Mode)."]
+    @Published var statusLog: [String] = ["Ready (Interchangeable Vision Model Mode)."]
     @Published var isListening: Bool = false
     @Published var isProcessing: Bool = false
     @Published var showFolderPicker: Bool = false
     @Published var showSavedBrowserSheet: Bool = false
     @Published var showCreatorBrowserSheet: Bool = false
+
+    @Published var selectedModel: LocalModelOption = SmolVLM2Engine.shared.selectedModel {
+        didSet {
+            SmolVLM2Engine.shared.selectedModel = selectedModel
+            Task { await refreshModelStatus() }
+        }
+    }
     @Published var smolVLMReady: Bool = false
     @Published var isDownloadingModel: Bool = false
     @Published var queue: [QueuedReelItem] = []
@@ -62,28 +69,40 @@ final class PipelineViewModel: ObservableObject {
         }
         restoreQueue()
         Task {
-            smolVLMReady = await SmolVLM2Engine.shared.isModelReady()
+            await refreshModelStatus()
         }
+    }
+
+    func refreshModelStatus() async {
+        smolVLMReady = await SmolVLM2Engine.shared.isModelReady(selectedModel)
     }
 
     func log(_ message: String) {
         statusLog.insert("[\(Date().formatted(date: .omitted, time: .shortened))] \(message)", at: 0)
     }
 
-    func downloadSmolVLM2() async {
+    func downloadSelectedModel() async {
         guard !isDownloadingModel else { return }
         isDownloadingModel = true
         defer { isDownloadingModel = false }
+
+        let target = selectedModel
         do {
-            try await SmolVLM2Engine.shared.downloadModels { [weak self] msg in
+            try await SmolVLM2Engine.shared.downloadWeights(for: target) { [weak self] msg in
                 Task { @MainActor in
                     self?.log(msg)
                 }
             }
-            smolVLMReady = await SmolVLM2Engine.shared.isModelReady()
+            await refreshModelStatus()
         } catch {
             log("Model download failed: \(error.localizedDescription)")
         }
+    }
+
+    func deleteSelectedModelWeights() async {
+        SmolVLM2Engine.shared.deleteDownloadedWeights(for: selectedModel)
+        await refreshModelStatus()
+        log("Deleted cached weights for \(selectedModel.displayName).")
     }
 
     private func saveQueue() {
@@ -143,7 +162,8 @@ final class PipelineViewModel: ObservableObject {
             queue.append(QueuedReelItem(url: reelURL, destination: target))
             saveQueue()
         }
-        log("Received Reel → '\(destLabel)'. Running SmolVLM2-2.2B & indexing...")
+
+        log("Received Reel → '\(destLabel)'. Running \(selectedModel.displayName)...")
         await processBatchQueue(destinationLabel: destLabel)
     }
 
@@ -256,8 +276,8 @@ final class PipelineViewModel: ObservableObject {
                 if !queue.contains(where: { $0.url == url }) {
                     queue.append(QueuedReelItem(url: url, destination: .autoDetect))
                     saveQueue()
-                    scheduleBackgroundProcessing()
                 }
+                scheduleBackgroundProcessing()
                 log("Queued Reel (\(queue.count))")
                 await poller.sendQuickActionKeyboard(chatId: msg.chat.id, text: "Queued (\(queue.count)). Tap where to save & run:")
             }
@@ -274,6 +294,7 @@ final class PipelineViewModel: ObservableObject {
             UIApplication.shared.endBackgroundTask(bgTask)
             bgTask = .invalid
         }
+
         defer {
             isProcessing = false
             UIApplication.shared.isIdleTimerDisabled = false
@@ -289,9 +310,10 @@ final class PipelineViewModel: ObservableObject {
 
         for (index, item) in items.enumerated() {
             if index > 0 {
-                log("Anti-rate-limit pause (8–16s)...")
+                log("Anti-rate-limit pause (8-16s)...")
                 await processor.paceBetweenRequests()
             }
+
             let itemDest = customDestinations.removeValue(forKey: item.url.absoluteString) ?? destinationLabel
             log("Processing [\(index + 1)/\(items.count)] \(item.url.lastPathComponent) → \(itemDest)...")
             do {
@@ -314,6 +336,7 @@ final class PipelineViewModel: ObservableObject {
                 log("Failed \(item.url.absoluteString): \(error.localizedDescription)")
             }
         }
+
         await inference.unloadModel()
 
         let activePoller = poller ?? (botToken.isEmpty ? nil : TelegramPoller(token: botToken))
@@ -325,7 +348,7 @@ final class PipelineViewModel: ObservableObject {
         }
     }
 
-    // MARK: - Authenticated Saved Reels Sync (Returns verified shortcodes for Bulk Unsave)
+    // MARK: - Authenticated Saved Reels Sync
 
     func syncAuthenticatedSavedReels(urls: [URL], cookieHeader: String, destination: String) async -> [String] {
         guard !urls.isEmpty else { return [] }
@@ -341,7 +364,7 @@ final class PipelineViewModel: ObservableObject {
 
         for (index, url) in urls.enumerated() {
             if index > 0 {
-                log("Anti-rate-limit pause (8–16s)...")
+                log("Anti-rate-limit pause (8-16s)...")
                 await processor.paceBetweenRequests()
             }
             log("Saved Sync [\(index + 1)/\(urls.count)] \(url.lastPathComponent)...")
@@ -367,18 +390,19 @@ final class PipelineViewModel: ObservableObject {
                 log("Skipped \(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
+
         await inference.unloadModel()
         return savedShortcodes
     }
 
-    // MARK: - Authenticated Creator Textbook Sync (WKWebView DOM + Session Cookies)
+    // MARK: - Authenticated Creator Textbook Sync
 
     @discardableResult
     func compileAuthenticatedCreatorReels(urls: [URL], handle: String, cookieHeader: String) async -> Int {
         let normalizedHandle = ProfileReelsCrawler.normalizeHandle(handle)
         guard !normalizedHandle.isEmpty, !urls.isEmpty else { return 0 }
-
         let atHandle = "@\(normalizedHandle)"
+
         isProcessing = true
         UIApplication.shared.isIdleTimerDisabled = true
         defer {
@@ -391,7 +415,7 @@ final class PipelineViewModel: ObservableObject {
 
         for (index, url) in urls.enumerated() {
             if index > 0 {
-                log("Anti-rate-limit pause (8–16s)...")
+                log("Anti-rate-limit pause (8-16s)...")
                 await processor.paceBetweenRequests()
             }
             log("Creator Sync [\(index + 1)/\(urls.count)] \(url.lastPathComponent) → Reel-Textbook-\(normalizedHandle)...")
@@ -422,6 +446,7 @@ final class PipelineViewModel: ObservableObject {
                 log("Skipped \(url.lastPathComponent): \(error.localizedDescription)")
             }
         }
+
         await inference.unloadModel()
         log("Completed Creator Textbook: Reel-Textbook-\(normalizedHandle) (\(savedCount)/\(urls.count) saved)")
         return savedCount
@@ -493,19 +518,32 @@ struct ReelTextbookApp: App {
                         }
                     }
 
-                    Section("2. Local Vision Model (SmolVLM2-2.2B Q4_K_M)") {
+                    Section("2. Local On-Device Model (Metal)") {
+                        Picker("Active Model", selection: $vm.selectedModel) {
+                            ForEach(LocalModelOption.allCases) { option in
+                                Text(option.displayName).tag(option)
+                            }
+                        }
+                        .disabled(vm.isDownloadingModel || vm.isProcessing)
+
                         HStack {
                             Circle()
                                 .fill(vm.smolVLMReady ? Color.green : Color.orange)
                                 .frame(width: 10, height: 10)
-                            Text(vm.smolVLMReady ? "SmolVLM2-2.2B Ready (On-Device Metal)" : "Weights Not Downloaded (~1.7 GB)")
-                                .foregroundStyle(.secondary)
+                            Text(vm.smolVLMReady ? "Weights Ready (On-Device Metal)" : "Weights Not Downloaded")
                         }
+                        .foregroundStyle(.secondary)
+
                         if !vm.smolVLMReady {
-                            Button(vm.isDownloadingModel ? "Downloading GGUF Weights..." : "Download SmolVLM2-2.2B Weights") {
-                                Task { await vm.downloadSmolVLM2() }
+                            Button(vm.isDownloadingModel ? "Downloading GGUF Weights..." : "Download Selected Model") {
+                                Task { await vm.downloadSelectedModel() }
                             }
                             .disabled(vm.isDownloadingModel)
+                        } else {
+                            Button("Delete Cached Model Weights", role: .destructive) {
+                                Task { await vm.deleteSelectedModelWeights() }
+                            }
+                            .disabled(vm.isDownloadingModel || vm.isProcessing)
                         }
                     }
 
@@ -533,8 +571,9 @@ struct ReelTextbookApp: App {
                                 .fill(vm.isListening ? Color.green : Color.orange)
                                 .frame(width: 10, height: 10)
                             Text(vm.isProcessing ? "Processing Reels..." : "\(vm.queue.count) queued")
-                                .foregroundStyle(.secondary)
                         }
+                        .foregroundStyle(.secondary)
+
                         if !vm.queue.isEmpty {
                             Button("Process Queue Now (\(vm.queue.count))") {
                                 Task { await vm.processBatchQueue() }
@@ -546,16 +585,16 @@ struct ReelTextbookApp: App {
                     Section("Activity Log") {
                         ForEach(vm.statusLog, id: \.self) { entry in
                             Text(entry)
-                                .font(.caption)
-                                .monospaced()
                         }
                     }
+                    .font(.caption)
+                    .monospaced()
                 }
                 .navigationTitle("ReelTextbook")
                 .onOpenURL { url in
                     Task { await vm.handleIncomingURL(url) }
                 }
-                .onChange(of: scenePhase) { _, newPhase in
+                .onChange(of: scenePhase) { newPhase in
                     if newPhase == .background {
                         vm.scheduleBackgroundProcessing()
                     }

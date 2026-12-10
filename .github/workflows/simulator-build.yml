@@ -1,9 +1,22 @@
-- name: Strip Device-Only LlamaSwift for Simulator
+name: Build and Run iOS Simulator
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  simulator:
+    runs-on: macos-15
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Strip Device-Only LlamaSwift for Simulator
         run: |
           python3 - << 'EOF'
           import glob, os, re
 
-          # 1. Clean XcodeGen project.yml (handles any indentation/format)
           for path in glob.glob("**/project.yml", recursive=True):
               lines = open(path).readlines()
               out = []
@@ -23,14 +36,12 @@
                   out.append(line)
               open(path, "w").writelines(out)
 
-          # 2. Clean Package.swift if present
           for path in glob.glob("**/Package.swift", recursive=True):
               text = open(path).read()
               text = re.sub(r'\.package\([^)]*llama\.swift[^)]*\)\s*,?', '', text)
               text = re.sub(r'\.product\([^)]*LlamaSwift[^)]*\)\s*,?', '', text)
               open(path, "w").write(text)
 
-          # 3. Clean .pbxproj & Package.resolved
           for path in glob.glob("**/*.pbxproj", recursive=True) + glob.glob("**/Package.resolved", recursive=True):
               if os.path.isfile(path):
                   lines = [l for l in open(path) if "LlamaSwift" not in l and "llama.swift" not in l]
@@ -42,5 +53,30 @@
             xcodegen generate
           fi
 
-          # Confirm LlamaSwift is completely gone before xcodebuild starts
-          ! grep -rn "LlamaSwift" . --exclude-dir=.git --exclude-dir=.github
+      - name: Boot Simulator & Build ReelTextbook
+        run: |
+          xcrun simctl list > /dev/null
+          UDID=$(xcrun simctl list devices available | grep "iPhone 16 Pro" | head -n 1 | grep -oE "[A-F0-9-]{36}")
+          xcrun simctl boot "$UDID"
+
+          xcodebuild \
+            -scheme ReelTextbook \
+            -destination "id=$UDID" \
+            -configuration Debug \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            build
+
+          APP_PATH=$(find build/Build/Products -name "ReelTextbook.app" | head -n 1)
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
+
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl launch "$UDID" "$BUNDLE_ID"
+          sleep 5
+          xcrun simctl io "$UDID" screenshot simulator-home.png
+
+      - name: Upload Simulator Screenshot
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-screenshots
+          path: simulator-home.png

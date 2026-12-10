@@ -104,8 +104,8 @@ final class ReelMediaProcessor {
         guard let shortcode = extractShortcode(from: urlString) else {
             throw ReelProcessorError.invalidInstagramURL
         }
-        let cleanPermalink = "https://www.instagram.com/reel/\(shortcode)/"
 
+        let cleanPermalink = "https://www.instagram.com/reel/\(shortcode)/"
         var activeCookies = cookieHeader
         if activeCookies == nil || activeCookies?.isEmpty == true {
             let stored = await WebViewReelHook.sharedInstagramCookieHeader()
@@ -137,22 +137,24 @@ final class ReelMediaProcessor {
         try FileManager.default.moveItem(at: tempFile, to: mp4URL)
 
         let transcript = (try? await transcribeAudio(from: mp4URL)) ?? ""
-        let frames = await extractKeyframes(from: mp4URL, count: 6, maxWidth: 1024)
-        let onScreenText = await extractOnScreenText(from: frames)
+
+        // 8 timestamped keyframes @ 1024px gives full chronological step visibility
+        let timedFrames = await extractTimedKeyframes(from: mp4URL, count: 8, maxWidth: 1024)
+        let onScreenText = await extractTimestampedOCR(from: timedFrames)
+        let imagesOnly = timedFrames.map(\.image)
 
         let taxonomy = ObsidianVaultWriter().existingTaxonomyPromptString(destination: taxonomyDestination)
         let rawVLMOutput = await SmolVLM2Engine.shared.describeKeyframes(
-            frames,
+            imagesOnly,
             caption: meta.caption,
             transcript: transcript,
             onScreenText: onScreenText,
             taxonomyContext: taxonomy
         )
 
-        // Append OCR text block so untouched ObsidianVaultWriter renders it automatically
         var combinedVisuals = rawVLMOutput
         if !onScreenText.isEmpty {
-            combinedVisuals += "\n\n### On-Screen Text (OCR)\n\(onScreenText)"
+            combinedVisuals += "\n\n### On-Screen Text Timeline (OCR)\n\(onScreenText)"
         }
 
         return ExtractedReelMedia(
@@ -162,19 +164,24 @@ final class ReelMediaProcessor {
             permalink: cleanPermalink,
             transcript: transcript,
             visualDescription: combinedVisuals,
-            keyframes: frames,
+            keyframes: imagesOnly,
             tempVideoURL: mp4URL
         )
     }
 
-    private func extractOnScreenText(from frames: [UIImage]) async -> String {
+    private struct TimedFrame {
+        let timestampSeconds: Double
+        let image: UIImage
+    }
+
+    private func extractTimestampedOCR(from frames: [TimedFrame]) async -> String {
         guard !frames.isEmpty else { return "" }
         return await Task.detached(priority: .userInitiated) {
-            var seenLines = Set<String>()
-            var orderedLines: [String] = []
+            var timelineBlocks: [String] = []
+            var previousNormalized = ""
 
             for frame in frames {
-                guard let cgImage = frame.cgImage else { continue }
+                guard let cgImage = frame.image.cgImage else { continue }
                 let request = VNRecognizeTextRequest()
                 request.recognitionLevel = .accurate
                 request.usesLanguageCorrection = true
@@ -183,21 +190,33 @@ final class ReelMediaProcessor {
                 try? handler.perform([request])
 
                 let observations = request.results ?? []
+                var frameLines: [String] = []
                 for obs in observations {
                     guard let candidate = obs.topCandidates(1).first,
-                          candidate.confidence >= 0.45 else { continue }
+                          candidate.confidence >= 0.42 else { continue }
                     let cleaned = candidate.string
                         .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard cleaned.count >= 2 else { continue }
-                    let key = cleaned.lowercased()
-                    if !seenLines.contains(key) {
-                        seenLines.insert(key)
-                        orderedLines.append(cleaned)
+                    if cleaned.count >= 2 {
+                        frameLines.append(cleaned)
                     }
                 }
+
+                guard !frameLines.isEmpty else { continue }
+                let joinedFrame = frameLines.joined(separator: " | ")
+                let normalized = joinedFrame.lowercased()
+
+                // Skip duplicate consecutive static slides while keeping every change in numbers/steps
+                if normalized == previousNormalized { continue }
+                previousNormalized = normalized
+
+                let mins = Int(frame.timestampSeconds) / 60
+                let secs = Int(frame.timestampSeconds) % 60
+                let stamp = String(format: "[%02d:%02d]", mins, secs)
+                timelineBlocks.append("\(stamp) \(joinedFrame)")
             }
-            return orderedLines.joined(separator: "\n")
+
+            return timelineBlocks.joined(separator: "\n")
         }.value
     }
 
@@ -318,7 +337,8 @@ final class ReelMediaProcessor {
         }
 
         guard let (data, response) = try? await URLSession.shared.data(for: req),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let items = json["items"] as? [[String: Any]],
               let first = items.first else {
@@ -329,9 +349,9 @@ final class ReelMediaProcessor {
         let author = (user?["username"] as? String) ?? ""
         let captionDict = first["caption"] as? [String: Any]
         let caption = (captionDict?["text"] as? String) ?? ""
-
         let videoVersions = first["video_versions"] as? [[String: Any]]
         let bestVideoStr = videoVersions?.first?["url"] as? String
+
         return ResolvedMetadata(
             author: author,
             caption: caption,
@@ -347,6 +367,7 @@ final class ReelMediaProcessor {
         req.setValue(Self.igAppID, forHTTPHeaderField: "X-IG-App-ID")
         req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         req.setValue("https://www.instagram.com/reel/\(shortcode)/", forHTTPHeaderField: "Referer")
+
         if let cookieHeader, !cookieHeader.isEmpty {
             req.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
             if let csrf = extractCookieValue(name: "csrftoken", from: cookieHeader) {
@@ -360,7 +381,8 @@ final class ReelMediaProcessor {
         req.httpBody = "variables=\(encodedVars)&doc_id=8845758582119845".data(using: .utf8)
 
         guard let (data, response) = try? await URLSession.shared.data(for: req),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let dataObj = json["data"] as? [String: Any],
               let media = dataObj["xdt_shortcode_media"] as? [String: Any] else {
@@ -439,7 +461,7 @@ final class ReelMediaProcessor {
         }
     }
 
-    private func extractKeyframes(from videoURL: URL, count: Int, maxWidth: CGFloat) async -> [UIImage] {
+    private func extractTimedKeyframes(from videoURL: URL, count: Int, maxWidth: CGFloat) async -> [TimedFrame] {
         let asset = AVURLAsset(url: videoURL)
         guard let duration = try? await asset.load(.duration) else { return [] }
         let totalSeconds = CMTimeGetSeconds(duration)
@@ -448,15 +470,16 @@ final class ReelMediaProcessor {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: maxWidth, height: maxWidth)
-        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.2, preferredTimescale: 600)
-        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.2, preferredTimescale: 600)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.15, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.15, preferredTimescale: 600)
 
-        var frames: [UIImage] = []
+        var frames: [TimedFrame] = []
         for i in 0..<count {
             let fraction = (Double(i) + 0.5) / Double(count)
-            let time = CMTime(seconds: totalSeconds * fraction, preferredTimescale: 600)
+            let stamp = totalSeconds * fraction
+            let time = CMTime(seconds: stamp, preferredTimescale: 600)
             if let (cgImage, _) = try? await generator.image(at: time) {
-                frames.append(UIImage(cgImage: cgImage))
+                frames.append(TimedFrame(timestampSeconds: stamp, image: UIImage(cgImage: cgImage)))
             }
         }
         return frames
@@ -476,7 +499,7 @@ final class ReelMediaProcessor {
         html.replacingOccurrences(of: "<[^>]+>", with: " ", options: .regularExpression)
             .replacingOccurrences(of: "&amp;", with: "&")
             .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
+            .replacingOccurrences(of: "&#039;", with: "'")
             .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -556,7 +579,6 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
     ) {
         guard message.name == "reelStreamHook",
               let body = message.body as? [String: Any] else { return }
-
         Task { @MainActor [weak self] in
             self?.handleHookPayload(body)
         }
@@ -569,7 +591,6 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
         if let author = body["author"] as? String, !author.isEmpty, capturedAuthor.isEmpty {
             capturedAuthor = author
         }
-
         if let urlString = body["videoURL"] as? String,
            let url = URL(string: urlString),
            !urlString.hasPrefix("blob:") {
@@ -583,12 +604,10 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        if let currentURL = webView.url?.absoluteString,
-           currentURL.contains("/accounts/login") {
+        if let currentURL = webView.url?.absoluteString, currentURL.contains("/accounts/login") {
             finish(with: .failure(ReelProcessorError.missingMediaStream))
             return
         }
-
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard let self, self.continuation != nil else { return }
@@ -645,12 +664,11 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
                     caption: caption || '',
                     author: author || ''
                 });
-            } catch (_) {}
+            } catch (e) {}
         }
 
         function scanObject(obj, depth) {
             if (!obj || typeof obj !== 'object' || depth > 14) return null;
-
             if (Array.isArray(obj.video_versions) && obj.video_versions.length > 0) {
                 const best = obj.video_versions[0];
                 if (best && typeof best.url === 'string') {
@@ -659,12 +677,10 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
                     return { videoURL: best.url, caption: cap, author: usr };
                 }
             }
-
             if (typeof obj.video_url === 'string' && obj.video_url.includes('.mp4')) {
                 const usr = obj.owner && typeof obj.owner.username === 'string' ? obj.owner.username : '';
                 return { videoURL: obj.video_url, caption: '', author: usr };
             }
-
             if (Array.isArray(obj)) {
                 for (let i = 0; i < obj.length; i++) {
                     const found = scanObject(obj[i], depth + 1);
@@ -685,7 +701,7 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
                 const parsed = JSON.parse(text);
                 const found = scanObject(parsed, 0);
                 if (found) postResult(found.videoURL, found.caption, found.author);
-            } catch (_) {
+            } catch (e) {
                 const match = text.match(/"url"\\s*:\\s*"(https:[^"]+\\.mp4[^"]*)"/);
                 if (match && match[1]) postResult(match[1], '', '');
             }
@@ -697,7 +713,7 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
             try {
                 const clone = response.clone();
                 clone.text().then(inspectText).catch(() => {});
-            } catch (_) {}
+            } catch (e) {}
             return response;
         };
 
@@ -711,7 +727,7 @@ private final class WebViewReelHook: NSObject, WKNavigationDelegate, WKScriptMes
             this.addEventListener('load', function() {
                 try {
                     if (typeof this.responseText === 'string') inspectText(this.responseText);
-                } catch (_) {}
+                } catch (e) {}
             });
             return origSend.apply(this, arguments);
         };

@@ -50,6 +50,10 @@ final class PipelineViewModel: ObservableObject {
     @Published var selectedModel: LocalModelOption = SmolVLM2Engine.shared.selectedModel {
         didSet {
             SmolVLM2Engine.shared.selectedModel = selectedModel
+            if selectedModel == .smolVLM2_2_2B {
+                showSavedBrowserSheet = false
+                showCreatorBrowserSheet = false
+            }
             Task { await refreshModelStatus() }
         }
     }
@@ -269,7 +273,7 @@ final class PipelineViewModel: ObservableObject {
                 creatorHandleInput = trimmed
                 await poller.sendMessage(
                     chatId: msg.chat.id,
-                    text: "Prefilled \(trimmed). Open ReelTextbook → Creator Reels Browser to scroll & compile safely with your authenticated session."
+                    text: "Prefilled \(trimmed). Select SmolVLM2-500M in ReelTextbook → Creator Reels Browser to scroll & compile safely."
                 )
             } else if let url = extractFirstURL(in: trimmed) {
                 customDestinations[url.absoluteString] = "Auto-Detect"
@@ -547,21 +551,34 @@ struct ReelTextbookApp: App {
                         }
                     }
 
-                    Section("3. Sync & Unsave My Saved Reels") {
-                        Button("Open Instagram Saved Reels Grid") {
-                            vm.showSavedBrowserSheet = true
+                    if vm.selectedModel == .smolVLM2_500M {
+                        Section("3. Sync & Unsave My Saved Reels") {
+                            Button("Open Instagram Saved Reels Grid") {
+                                vm.showSavedBrowserSheet = true
+                            }
+                            .disabled(vm.isProcessing)
                         }
-                        .disabled(vm.isProcessing)
-                    }
 
-                    Section("4. Compile Creator Textbook (Authenticated Browser)") {
-                        TextField("Enter creator username (e.g. @username)", text: $vm.creatorHandleInput)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        Button("Open Creator Reels Browser") {
-                            vm.showCreatorBrowserSheet = true
+                        Section("4. Compile Creator Textbook (Authenticated Browser)") {
+                            TextField("Enter creator username (e.g. @username)", text: $vm.creatorHandleInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("Open Creator Reels Browser") {
+                                vm.showCreatorBrowserSheet = true
+                            }
+                            .disabled(vm.isProcessing)
                         }
-                        .disabled(vm.isProcessing)
+                    } else {
+                        Section("Batch Saved Sync & Creator Textbook") {
+                            Label {
+                                Text("Run the 2.2B model on your computer if you want the same 2.2B quality while batch-saving videos to a textbook and unsaving them. Switch to SmolVLM2-500M above to use those features directly on iPhone.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            } icon: {
+                                Image(systemName: "desktopcomputer")
+                                    .foregroundStyle(.blue)
+                            }
+                        }
                     }
 
                     Section("5. Live Queue & Optional Telegram Bot") {

@@ -18,7 +18,6 @@ struct ReelSynthesis {
 }
 
 final class SequentialInferenceEngine {
-
     func analyze(
         media: ExtractedReelMedia,
         sourceURL: URL,
@@ -54,6 +53,7 @@ final class SequentialInferenceEngine {
         let regexCandidates = extractPatternCandidates(from: fullCorpus)
         var mergedCandidates: [(name: String, kind: String)] = []
         var seenNames = Set<String>()
+
         for item in (rawResourceCandidates + regexCandidates) {
             let key = item.name.lowercased()
             guard key.count >= 2, !seenNames.contains(key) else { continue }
@@ -74,7 +74,7 @@ final class SequentialInferenceEngine {
             ? [cleanVisuals, media.caption]
             : [media.caption, media.transcript, cleanVisuals]
 
-        let combined = prioritizedSources.filter { !$0.isEmpty }.joined(separator: ". ")
+        let combined = prioritizedSources.filter { !$0.isEmpty }.joined(separator: " ")
         let sentences = combined
             .components(separatedBy: CharacterSet(charactersIn: ".!?\n"))
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -82,7 +82,7 @@ final class SequentialInferenceEngine {
 
         let unique = Array(NSOrderedSet(array: sentences)).compactMap { $0 as? String }
         var takeaways = unique.isEmpty
-            ? ["Captured from Instagram Reel (@\(creator)) via SmolVLM2-2.2B."]
+            ? ["Captured from Instagram Reel (@\(creator)) via \(SmolVLM2Engine.shared.selectedModel.displayName)."]
             : Array(unique.prefix(4))
 
         // Append auto-resolved GitHub repos, tools, apps, books, and references directly into Key Takeaways
@@ -140,7 +140,7 @@ final class SequentialInferenceEngine {
             }
         }
 
-        let repoPattern = #"(?:github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"#
+        let repoPattern = #"(?:github\.com/)?([A-Za-z0-9_-]+/[A-Za-z0-9_.-]+)"#
         if let regex = try? NSRegularExpression(pattern: repoPattern) {
             let range = NSRange(text.startIndex..., in: text)
             for match in regex.matches(in: text, range: range) {
@@ -178,7 +178,7 @@ final class SequentialInferenceEngine {
     }
 
     private func lookupSingleResource(name: String, kind: String) async -> ResolvedResource? {
-        let cleanName = name.trimmingCharacters(in: CharacterSet(charactersIn: " \"'`•-"))
+        let cleanName = name.trimmingCharacters(in: CharacterSet(charactersIn: " \"'-"))
         guard !cleanName.isEmpty else { return nil }
 
         if cleanName.lowercased().hasPrefix("http://") || cleanName.lowercased().hasPrefix("https://") {
@@ -191,7 +191,6 @@ final class SequentialInferenceEngine {
         }
 
         let lowerKind = kind.lowercased()
-
         if lowerKind.contains("github") || lowerKind.contains("repo") || cleanName.contains("/") {
             if let gh = await searchGitHubRepository(query: cleanName) {
                 return gh
@@ -222,6 +221,7 @@ final class SequentialInferenceEngine {
         guard let url = URL(string: "https://api.github.com/search/repositories?q=\(encoded)&per_page=1") else {
             return nil
         }
+
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -241,6 +241,7 @@ final class SequentialInferenceEngine {
         let desc = (top["description"] as? String) ?? "GitHub repository"
         let stars = (top["stargazers_count"] as? Int) ?? 0
         let starText = stars > 0 ? " (\(stars.formatted()) ★)" : ""
+
         return ResolvedResource(
             title: "\(fullName)\(starText)",
             kind: "GitHub Repo",
@@ -254,6 +255,7 @@ final class SequentialInferenceEngine {
         guard let url = URL(string: "https://en.wikipedia.org/w/api.php?action=opensearch&search=\(encoded)&limit=1&namespace=0&format=json") else {
             return nil
         }
+
         var req = URLRequest(url: url)
         req.timeoutInterval = 8
         req.setValue("ReelTextbook-iOS/1.0", forHTTPHeaderField: "User-Agent")

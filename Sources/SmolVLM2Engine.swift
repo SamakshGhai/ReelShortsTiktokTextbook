@@ -4,16 +4,94 @@ import UIKit
 import LlamaSwift
 #endif
 
+enum LocalModelOption: String, CaseIterable, Identifiable {
+    case smolVLM2_2_2B = "smolvlm2_2_2b"
+    case smolVLM2_500M = "smolvlm2_500m"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .smolVLM2_2_2B:
+            return "SmolVLM2-2.2B (Vision + Text • ~1.7 GB)"
+        case .smolVLM2_500M:
+            return "SmolVLM2-500M (Fast Vision + Text • ~636 MB)"
+        }
+    }
+
+    var modelFilename: String {
+        switch self {
+        case .smolVLM2_2_2B:
+            return "SmolVLM2-2.2B-Instruct-Q4_K_M.gguf"
+        case .smolVLM2_500M:
+            return "SmolVLM2-500M-Video-Instruct-Q8_0.gguf"
+        }
+    }
+
+    var modelURL: URL {
+        switch self {
+        case .smolVLM2_2_2B:
+            return URL(string: "https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/resolve/main/SmolVLM2-2.2B-Instruct-Q4_K_M.gguf")!
+        case .smolVLM2_500M:
+            return URL(string: "https://huggingface.co/ggml-org/SmolVLM2-500M-Video-Instruct-GGUF/resolve/main/SmolVLM2-500M-Video-Instruct-Q8_0.gguf")!
+        }
+    }
+
+    var mmprojFilename: String {
+        switch self {
+        case .smolVLM2_2_2B:
+            return "mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf"
+        case .smolVLM2_500M:
+            return "mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf"
+        }
+    }
+
+    var mmprojURL: URL {
+        switch self {
+        case .smolVLM2_2_2B:
+            return URL(string: "https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/resolve/main/mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf")!
+        case .smolVLM2_500M:
+            return URL(string: "https://huggingface.co/ggml-org/SmolVLM2-500M-Video-Instruct-GGUF/resolve/main/mmproj-SmolVLM2-500M-Video-Instruct-f16.gguf")!
+        }
+    }
+
+    var minModelBytes: Int64 {
+        switch self {
+        case .smolVLM2_2_2B: return 500_000_000
+        case .smolVLM2_500M: return 200_000_000
+        }
+    }
+
+    var minMmprojBytes: Int64 {
+        switch self {
+        case .smolVLM2_2_2B: return 100_000_000
+        case .smolVLM2_500M: return 80_000_000
+        }
+    }
+
+    var projSizeLabel: String {
+        switch self {
+        case .smolVLM2_2_2B: return "~593 MB"
+        case .smolVLM2_500M: return "~199 MB"
+        }
+    }
+}
+
 final class SmolVLM2Engine: @unchecked Sendable {
     static let shared = SmolVLM2Engine()
-
-    private let modelFilename = "SmolVLM2-2.2B-Instruct-Q4_K_M.gguf"
-    private let mmprojFilename = "mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf"
-
-    private let modelURL = URL(string: "https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/resolve/main/SmolVLM2-2.2B-Instruct-Q4_K_M.gguf")!
-    private let mmprojURL = URL(string: "https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/resolve/main/mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf")!
+    private let selectedModelKey = "selected_local_model_id"
 
     private init() {}
+
+    var selectedModel: LocalModelOption {
+        get {
+            let raw = UserDefaults.standard.string(forKey: selectedModelKey) ?? LocalModelOption.smolVLM2_2_2B.rawValue
+            return LocalModelOption(rawValue: raw) ?? .smolVLM2_2_2B
+        }
+        set {
+            UserDefaults.standard.set(newValue.rawValue, forKey: selectedModelKey)
+        }
+    }
 
     var modelsDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -22,40 +100,61 @@ final class SmolVLM2Engine: @unchecked Sendable {
         return dir
     }
 
-    var modelFileURL: URL { modelsDirectory.appendingPathComponent(modelFilename) }
-    var mmprojFileURL: URL { modelsDirectory.appendingPathComponent(mmprojFilename) }
+    func modelFileURL(for option: LocalModelOption) -> URL {
+        modelsDirectory.appendingPathComponent(option.modelFilename)
+    }
 
-    func isModelReady() async -> Bool {
+    func mmprojFileURL(for option: LocalModelOption) -> URL {
+        modelsDirectory.appendingPathComponent(option.mmprojFilename)
+    }
+
+    func isModelReady(_ option: LocalModelOption? = nil) async -> Bool {
+        let target = option ?? selectedModel
         let fm = FileManager.default
-        guard fm.fileExists(atPath: modelFileURL.path),
-              fm.fileExists(atPath: mmprojFileURL.path) else {
+        let mURL = modelFileURL(for: target)
+        let pURL = mmprojFileURL(for: target)
+
+        guard fm.fileExists(atPath: mURL.path),
+              fm.fileExists(atPath: pURL.path) else {
             return false
         }
-        let modelSize = (try? fm.attributesOfItem(atPath: modelFileURL.path)[.size] as? Int64) ?? 0
-        let projSize = (try? fm.attributesOfItem(atPath: mmprojFileURL.path)[.size] as? Int64) ?? 0
-        return modelSize > 500_000_000 && projSize > 100_000_000
+        let modelSize = (try? fm.attributesOfItem(atPath: mURL.path)[.size] as? Int64) ?? 0
+        let projSize = (try? fm.attributesOfItem(atPath: pURL.path)[.size] as? Int64) ?? 0
+        return modelSize > target.minModelBytes && projSize > target.minMmprojBytes
+    }
+
+    func deleteDownloadedWeights(for option: LocalModelOption) {
+        try? FileManager.default.removeItem(at: modelFileURL(for: option))
+        try? FileManager.default.removeItem(at: mmprojFileURL(for: option))
     }
 
     func downloadModels(progressHandler: @escaping @Sendable (String) -> Void) async throws {
-        try await downloadWeights(progressHandler: progressHandler)
+        try await downloadWeights(for: selectedModel, progressHandler: progressHandler)
     }
 
-    func downloadWeights(progressHandler: @escaping @Sendable (String) -> Void) async throws {
-        if !FileManager.default.fileExists(atPath: modelFileURL.path) {
-            progressHandler("Downloading SmolVLM2-2.2B Q4_K_M (~1.11 GB)...")
-            let (tmpModel, _) = try await URLSession.shared.download(from: modelURL)
-            try? FileManager.default.removeItem(at: modelFileURL)
-            try FileManager.default.moveItem(at: tmpModel, to: modelFileURL)
+    func downloadWeights(
+        for option: LocalModelOption? = nil,
+        progressHandler: @escaping @Sendable (String) -> Void
+    ) async throws {
+        let target = option ?? selectedModel
+        let destModelURL = modelFileURL(for: target)
+        let destProjURL = mmprojFileURL(for: target)
+
+        if !FileManager.default.fileExists(atPath: destModelURL.path) {
+            progressHandler("Downloading \(target.displayName)...")
+            let (tmpModel, _) = try await URLSession.shared.download(from: target.modelURL)
+            try? FileManager.default.removeItem(at: destModelURL)
+            try FileManager.default.moveItem(at: tmpModel, to: destModelURL)
         }
 
-        if !FileManager.default.fileExists(atPath: mmprojFileURL.path) {
-            progressHandler("Downloading SmolVLM2-2.2B mmproj (~593 MB)...")
-            let (tmpProj, _) = try await URLSession.shared.download(from: mmprojURL)
-            try? FileManager.default.removeItem(at: mmprojFileURL)
-            try FileManager.default.moveItem(at: tmpProj, to: mmprojFileURL)
+        if !FileManager.default.fileExists(atPath: destProjURL.path) {
+            progressHandler("Downloading Vision Projector (\(target.projSizeLabel))...")
+            let (tmpProj, _) = try await URLSession.shared.download(from: target.mmprojURL)
+            try? FileManager.default.removeItem(at: destProjURL)
+            try FileManager.default.moveItem(at: tmpProj, to: destProjURL)
         }
 
-        progressHandler("SmolVLM2-2.2B ready on-device.")
+        progressHandler("\(target.displayName) ready on-device.")
     }
 
     func describeKeyframes(
@@ -65,19 +164,22 @@ final class SmolVLM2Engine: @unchecked Sendable {
         onScreenText: String = "",
         taxonomyContext: String = ""
     ) async -> String {
+        let activeOption = selectedModel
         guard !images.isEmpty else { return "" }
-        guard await isModelReady() else {
-            return "_SmolVLM2-2.2B weights not downloaded yet — tap 'Download SmolVLM2-2.2B Weights' in the app._"
+        guard await isModelReady(activeOption) else {
+            return "_\(activeOption.displayName) not downloaded yet — tap 'Download Selected Model' in the app._"
         }
 
         #if canImport(LlamaSwift)
+        // Use 6 keyframes (3 batches of 2 frames) for both Vision models so micro-details stay equally dense
         let capped = Array(images.prefix(6))
         var chunkDescriptions: [String] = []
         var idx = 0
         while idx < capped.count {
             let batch = Array(capped[idx..<min(idx + 2, capped.count)])
             let includeClassification = (idx == 0)
-            if let text = runOneShotInference(
+            if let text = runVisionInference(
+                option: activeOption,
                 images: batch,
                 caption: caption,
                 transcript: transcript,
@@ -96,7 +198,68 @@ final class SmolVLM2Engine: @unchecked Sendable {
     }
 
     #if canImport(LlamaSwift)
-    private func runOneShotInference(
+    private func extractHighSignalTokens(from corpus: String) -> String {
+        let pattern = #"\b(?:\d+(?:\.\d+)?(?:/\d+)?\s*(?:mm|cm|m|in|inch|ft|g|kg|mg|ml|l|oz|lb|lbs|%|x|fps|hz|khz|mhz|ghz|gb|tb|mb|w|v|amp|amps|deg|°|s|sec|min|mins|hr|hrs|reps|sets|cal|kcal|px)?|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|--[a-z0-9-]+)\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+            return ""
+        }
+        let range = NSRange(corpus.startIndex..., in: corpus)
+        var seen = Set<String>()
+        var hits: [String] = []
+        for match in regex.matches(in: corpus, range: range) {
+            if let r = Range(match.range, in: corpus) {
+                let token = String(corpus[r]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let key = token.lowercased()
+                if token.count >= 2 && !seen.contains(key) {
+                    seen.insert(key)
+                    hits.append(token)
+                }
+            }
+        }
+        return hits.prefix(35).joined(separator: ", ")
+    }
+
+    private func buildInstructionPrompt(
+        caption: String,
+        transcript: String,
+        onScreenText: String,
+        taxonomyContext: String,
+        imageMarkers: String
+    ) -> String {
+        let cleanCaption = String(caption.prefix(500)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTranscript = String(transcript.prefix(700)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanOCR = String(onScreenText.prefix(1000)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let extractedSpecs = extractHighSignalTokens(from: "\(cleanCaption)\n\(cleanTranscript)\n\(cleanOCR)")
+
+        return """
+        <|im_start|>User:\(imageMarkers)
+        Caption: \(cleanCaption.isEmpty ? "None" : cleanCaption)
+        Spoken Transcript: \(cleanTranscript.isEmpty ? "None (Silent / Visual-Only Video)" : cleanTranscript)
+        Timestamped On-Screen Text (OCR):
+        \(cleanOCR.isEmpty ? "None" : cleanOCR)
+        Detected Numbers, Specs & Slugs: \(extractedSpecs.isEmpty ? "None" : extractedSpecs)
+        Existing Textbook Chapters:
+        \(taxonomyContext.isEmpty ? "None yet" : taxonomyContext)
+
+        Instructions:
+        1. Classify the PRIMARY subject strictly (do NOT guess AI/Tech unless genuinely about software, AI, or hardware). Reuse an exact Chapter & Subchapter above if it fits, or create an accurate new one.
+        2. Preserve EVERY concrete micro-detail shown in the frames, OCR timeline, and transcript: exact numbers, counts, measurements/dimensions, settings/parameters, ingredients/macros, chronological step-by-step sequence, part/tool names, UI labels, code/CLI commands, formulas, prices, or techniques.
+        3. List any unlinked external resources mentioned or shown (GitHub repos, open-source libraries, SaaS tools, apps, AI models, websites, books, research papers, or specific products).
+
+        Reply in this exact format:
+        CATEGORY: <Chapter Name>
+        SUBCATEGORY: <Subchapter Name>
+        VISUALS:
+        - **Core Concept:** <1-2 sentence technical overview>
+        - **Step-by-Step Breakdown:** <chronological steps using timestamps/sequences>
+        - **Exact Specs, Numbers & Parameters:** <every measurement, count, setting, ingredient, command, or part/tool name>
+        RESOURCES: <comma-separated list of Name (type: github/tool/app/model/book/product/website), or None><end_of_utterance>
+        Assistant:
+        """
+    }
+
+    private func runVisionInference(
+        option: LocalModelOption,
         images: [UIImage],
         caption: String,
         transcript: String,
@@ -104,12 +267,14 @@ final class SmolVLM2Engine: @unchecked Sendable {
         taxonomyContext: String,
         includeClassification: Bool
     ) -> String? {
+        let projURL = mmprojFileURL(for: option)
+
         llama_backend_init()
         defer { llama_backend_free() }
 
         var mparams = llama_model_default_params()
         mparams.n_gpu_layers = 99
-        guard let model = llama_model_load_from_file(modelFileURL.path, mparams) else {
+        guard let model = llama_model_load_from_file(modelFileURL(for: option).path, mparams) else {
             return nil
         }
         defer { llama_model_free(model) }
@@ -128,7 +293,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
         var mtmdParams = mtmd_context_params_default()
         mtmdParams.use_gpu = true
         mtmdParams.n_threads = 4
-        guard let mctx = mtmd_init_from_file(mmprojFileURL.path, model, mtmdParams) else {
+        guard let mctx = mtmd_init_from_file(projURL.path, model, mtmdParams) else {
             return nil
         }
         defer { mtmd_free(mctx) }
@@ -150,32 +315,15 @@ final class SmolVLM2Engine: @unchecked Sendable {
         let marker = String(cString: mtmd_default_marker())
         let imageMarkers = Array(repeating: marker, count: bitmaps.count).joined(separator: "\n")
 
-        let cleanCaption = String(caption.prefix(350)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanTranscript = String(transcript.prefix(400)).trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanOCR = String(onScreenText.prefix(500)).trimmingCharacters(in: .whitespacesAndNewlines)
-
         let prompt: String
         if includeClassification {
-            prompt = """
-            <|im_start|>User:\(imageMarkers)
-            Caption: \(cleanCaption.isEmpty ? "None" : cleanCaption)
-            Spoken Transcript: \(cleanTranscript.isEmpty ? "None (Silent / Visual-Only Video)" : cleanTranscript)
-            On-Screen OCR Text: \(cleanOCR.isEmpty ? "None" : cleanOCR)
-            Existing Textbook Chapters:
-            \(taxonomyContext.isEmpty ? "None yet" : taxonomyContext)
-
-            Instructions:
-            1. Classify the PRIMARY subject strictly (do NOT guess AI/Tech unless genuinely about software, AI, or hardware). Reuse an exact Chapter & Subchapter above if it fits, or create an accurate new one.
-            2. Extract dense, concrete MICRO-DETAILS applicable to this video's domain—especially if there is no spoken audio: exact numbers, counts, measurements/dimensions, settings/parameters, ingredients/macros, steps/sequences, part/tool names, UI labels, code syntax, formulas, prices, or visual techniques shown in the frames.
-            3. List any unlinked external resources mentioned or shown on screen (GitHub repos, open-source libraries, SaaS tools, apps, AI models, websites, books, research papers, or specific products).
-
-            Reply in this exact format:
-            CATEGORY: <Chapter Name>
-            SUBCATEGORY: <Subchapter Name>
-            VISUALS: <detailed breakdown of actions, step-by-step mechanics, and all concrete micro-details/specs/numbers/labels seen in the frames>
-            RESOURCES: <comma-separated list of Name (type: github/tool/app/model/book/product/website), or None><end_of_utterance>
-            Assistant:
-            """
+            prompt = buildInstructionPrompt(
+                caption: caption,
+                transcript: transcript,
+                onScreenText: onScreenText,
+                taxonomyContext: taxonomyContext,
+                imageMarkers: imageMarkers
+            )
         } else {
             prompt = """
             <|im_start|>User:\(imageMarkers)
@@ -216,7 +364,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
         let sparams = llama_sampler_chain_default_params()
         guard let sampler = llama_sampler_chain_init(sparams) else { return nil }
         defer { llama_sampler_free(sampler) }
-        llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.2))
+        llama_sampler_chain_add(sampler, llama_sampler_init_temp(0.15))
         llama_sampler_chain_add(sampler, llama_sampler_init_dist(42))
 
         let vocab = llama_model_get_vocab(model)
@@ -224,7 +372,7 @@ final class SmolVLM2Engine: @unchecked Sendable {
         defer { llama_batch_free(batch) }
 
         var outputBytes: [CChar] = []
-        let maxNewTokens = includeClassification ? 420 : 280
+        let maxNewTokens = includeClassification ? 500 : 320
 
         for _ in 0..<maxNewTokens {
             let token = llama_sampler_sample(sampler, lctx, -1)

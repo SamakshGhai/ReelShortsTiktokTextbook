@@ -1,44 +1,58 @@
-name: Build iOS Simulator App (Appetize)
+name: Run iOS Simulator on Mac Runner
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ main ]
 
 jobs:
-  build-simulator:
-    runs-on: macos-latest
+  simulator:
+    runs-on: macos-15
     steps:
-      - name: Checkout Repo
+      - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      - name: Build Simulator .app (Unsigned)
+      - name: Exclude iOS-Device-Only LlamaSwift for Simulator Build
         run: |
+          if [ -f "project.yml" ]; then
+            # Remove llama.swift package/dependency from project.yml for Simulator build
+            python3 -c '
+          import re
+          text = open("project.yml").read()
+          text = re.sub(r"(?m)^[ \t]*- package: llama\.swift\n(?:[ \t]+.*\n)*", "", text)
+          text = re.sub(r"(?m)^[ \t]*llama\.swift:\n(?:[ \t]+.*\n)*", "", text)
+          open("project.yml", "w").write(text)
+          '
+            brew install xcodegen
+            xcodegen generate
+          else
+            # Strip LlamaSwift references directly from .pbxproj if no project.yml
+            PBX=$(find . -name "project.pbxproj" | head -n 1)
+            sed -i '' '/LlamaSwift/d;/llama\.swift/d' "$PBX"
+          fi
+
+      - name: Boot iPhone Simulator & Build App
+        run: |
+          xcrun simctl list > /dev/null
+          UDID=$(xcrun simctl list devices available | grep "iPhone 16 Pro" | head -n 1 | grep -oE "[A-F0-9-]{36}")
+          xcrun simctl boot "$UDID"
+
           xcodebuild \
-            -project ReelTextbook.xcodeproj \
             -scheme ReelTextbook \
+            -destination "id=$UDID" \
             -configuration Debug \
-            -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      - name: Zip .app for Appetize.io
-        run: |
-          cd build/Build/Products/Debug-iphonesimulator
-          zip -r ../../../../ReelTextbook-Simulator.zip ReelTextbook.app
+          APP_PATH=$(find build/Build/Products -name "ReelTextbook.app" | head -n 1)
+          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
 
-      - name: Upload Simulator Artifact
+          xcrun simctl install "$UDID" "$APP_PATH"
+          xcrun simctl launch "$UDID" "$BUNDLE_ID"
+          sleep 5
+          xcrun simctl io "$UDID" screenshot simulator-home.png
+
+      - name: Upload Simulator Screenshots
         uses: actions/upload-artifact@v4
         with:
-          name: ReelTextbook-Simulator
-          path: ReelTextbook-Simulator.zip
+          name: simulator-screenshots
+          path: "*.png"

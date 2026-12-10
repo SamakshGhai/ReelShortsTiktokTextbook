@@ -34,12 +34,11 @@ jobs:
                   if "LlamaSwift" in line or "llama.swift" in line:
                       continue
                   out.append(line)
-              open(path, "w").writelines(out)
 
-          for path in glob.glob("**/Package.swift", recursive=True):
-              text = open(path).read()
-              text = re.sub(r'\.package\([^)]*llama\.swift[^)]*\)\s*,?', '', text)
-              text = re.sub(r'\.product\([^)]*LlamaSwift[^)]*\)\s*,?', '', text)
+              text = "".join(out)
+              # Fix empty YAML sections left behind after removing llama.swift
+              text = re.sub(r"(?m)^([ \t]*dependencies:\s*)$(?![ \t]*\n\1[ \t]+-)", r"\1 []", text)
+              text = re.sub(r"(?m)^([ \t]*packages:\s*)$(?![ \t]*\n\1[ \t]+\S)", r"\1 {}", text)
               open(path, "w").write(text)
 
           for path in glob.glob("**/*.pbxproj", recursive=True) + glob.glob("**/Package.resolved", recursive=True):

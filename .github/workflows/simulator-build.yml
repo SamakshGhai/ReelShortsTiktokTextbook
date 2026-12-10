@@ -1,38 +1,40 @@
-name: Build and Run iOS Simulator
-
-on:
-  workflow_dispatch:
-
-jobs:
-  simulator:
-    runs-on: macos-15
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Strip Device-Only LlamaSwift for Simulator
+- name: Strip Device-Only LlamaSwift for Simulator
         run: |
           python3 - << 'EOF'
-          import glob, re
+          import glob, os, re
 
-          # 1. Strip from XcodeGen project.yml if present
+          # 1. Clean XcodeGen project.yml (handles any indentation/format)
           for path in glob.glob("**/project.yml", recursive=True):
-              text = open(path).read()
-              text = re.sub(r"(?m)^[ \t]*- package: llama\.swift\n(?:[ \t]+.*\n)*", "", text)
-              text = re.sub(r"(?m)^[ \t]*llama\.swift:\n(?:[ \t]+.*\n)*", "", text)
-              open(path, "w").write(text)
+              lines = open(path).readlines()
+              out = []
+              skip_indent = None
+              for line in lines:
+                  stripped = line.lstrip(" ")
+                  indent = len(line) - len(stripped)
+                  if skip_indent is not None:
+                      if stripped == "" or indent > skip_indent:
+                          continue
+                      skip_indent = None
+                  if re.match(r"^(-\s*package:\s*llama\.swift|llama\.swift\s*:)", stripped):
+                      skip_indent = indent
+                      continue
+                  if "LlamaSwift" in line or "llama.swift" in line:
+                      continue
+                  out.append(line)
+              open(path, "w").writelines(out)
 
-          # 2. Strip from Package.swift if present
+          # 2. Clean Package.swift if present
           for path in glob.glob("**/Package.swift", recursive=True):
               text = open(path).read()
-              text = re.sub(r'\.package\([^)]*llama\.swift[^)]*\),?', '', text)
-              text = re.sub(r'\.product\([^)]*LlamaSwift[^)]*\),?', '', text)
+              text = re.sub(r'\.package\([^)]*llama\.swift[^)]*\)\s*,?', '', text)
+              text = re.sub(r'\.product\([^)]*LlamaSwift[^)]*\)\s*,?', '', text)
               open(path, "w").write(text)
 
-          # 3. Strip from any existing .pbxproj
-          for path in glob.glob("**/*.pbxproj", recursive=True):
-              lines = [l for l in open(path) if "LlamaSwift" not in l and "llama.swift" not in l]
-              open(path, "w").writelines(lines)
+          # 3. Clean .pbxproj & Package.resolved
+          for path in glob.glob("**/*.pbxproj", recursive=True) + glob.glob("**/Package.resolved", recursive=True):
+              if os.path.isfile(path):
+                  lines = [l for l in open(path) if "LlamaSwift" not in l and "llama.swift" not in l]
+                  open(path, "w").writelines(lines)
           EOF
 
           if [ -f "project.yml" ]; then
@@ -40,30 +42,5 @@ jobs:
             xcodegen generate
           fi
 
-      - name: Boot Simulator & Build ReelTextbook
-        run: |
-          xcrun simctl list > /dev/null
-          UDID=$(xcrun simctl list devices available | grep "iPhone 16 Pro" | head -n 1 | grep -oE "[A-F0-9-]{36}")
-          xcrun simctl boot "$UDID"
-
-          xcodebuild \
-            -scheme ReelTextbook \
-            -destination "id=$UDID" \
-            -configuration Debug \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
-          APP_PATH=$(find build/Build/Products -name "ReelTextbook.app" | head -n 1)
-          BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist")
-
-          xcrun simctl install "$UDID" "$APP_PATH"
-          xcrun simctl launch "$UDID" "$BUNDLE_ID"
-          sleep 5
-          xcrun simctl io "$UDID" screenshot simulator-home.png
-
-      - name: Upload Simulator Screenshot
-        uses: actions/upload-artifact@v4
-        with:
-          name: simulator-screenshots
-          path: simulator-home.png
+          # Confirm LlamaSwift is completely gone before xcodebuild starts
+          ! grep -rn "LlamaSwift" . --exclude-dir=.git --exclude-dir=.github

@@ -7,7 +7,7 @@ on:
 
 jobs:
   simulator:
-    runs-on: macos-15
+    runs-on: macos-13
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -28,18 +28,34 @@ jobs:
                       if stripped == "" or indent > skip_indent:
                           continue
                       skip_indent = None
-                  if re.match(r"^(-\s*package:\s*llama\.swift|llama\.swift\s*:)", stripped):
+                  if re.match(r"^(-\s*package:\s*(?:LlamaSwift|llama\.swift)|(?:LlamaSwift|llama\.swift)\s*:)", stripped, re.IGNORECASE):
                       skip_indent = indent
                       continue
                   if "LlamaSwift" in line or "llama.swift" in line:
                       continue
                   out.append(line)
 
-              text = "".join(out)
-              # Fix empty YAML sections left behind after removing llama.swift
-              text = re.sub(r"(?m)^([ \t]*dependencies:\s*)$(?![ \t]*\n\1[ \t]+-)", r"\1 []", text)
-              text = re.sub(r"(?m)^([ \t]*packages:\s*)$(?![ \t]*\n\1[ \t]+\S)", r"\1 {}", text)
-              open(path, "w").write(text)
+              cleaned = []
+              for i, line in enumerate(out):
+                  m = re.match(r"^([ \t]*)(dependencies|packages):\s*$", line)
+                  if m:
+                      indent = len(m.group(1))
+                      has_child = False
+                      for nxt in out[i + 1:]:
+                          if nxt.strip() == "":
+                              continue
+                          nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+                          if nxt_indent > indent:
+                              has_child = True
+                          break
+                      if not has_child:
+                          empty_val = "[]" if m.group(2) == "dependencies" else "{}"
+                          nl = "\n" if line.endswith("\n") else ""
+                          cleaned.append(f"{m.group(1)}{m.group(2)}: {empty_val}{nl}")
+                          continue
+                  cleaned.append(line)
+
+              open(path, "w").writelines(cleaned)
 
           for path in glob.glob("**/*.pbxproj", recursive=True) + glob.glob("**/Package.resolved", recursive=True):
               if os.path.isfile(path):
@@ -55,7 +71,10 @@ jobs:
       - name: Boot Simulator & Build ReelTextbook
         run: |
           xcrun simctl list > /dev/null
-          UDID=$(xcrun simctl list devices available | grep "iPhone 16 Pro" | head -n 1 | grep -oE "[A-F0-9-]{36}")
+          UDID=$(xcrun simctl list devices available | grep -E "iPhone (16|15|14)" | head -n 1 | grep -oE "[A-F0-9-]{36}")
+          if [ -z "$UDID" ]; then
+            UDID=$(xcrun simctl list devices available | grep "iPhone" | head -n 1 | grep -oE "[A-F0-9-]{36}")
+          fi
           xcrun simctl boot "$UDID"
 
           xcodebuild \

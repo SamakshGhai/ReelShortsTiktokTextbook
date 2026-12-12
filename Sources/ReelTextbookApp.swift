@@ -135,7 +135,7 @@ final class PipelineViewModel: ObservableObject {
             do {
                 try writer.saveVaultBookmark(url: url)
                 linkedVaultName = url.lastPathComponent
-                log("Linked Obsidian folder: \(url.lastPathComponent)")
+                log("Linked textbook folder: \(url.lastPathComponent)")
             } catch {
                 log("Bookmark error: \(error.localizedDescription)")
             }
@@ -241,7 +241,7 @@ final class PipelineViewModel: ObservableObject {
                 let chosen = String(data.dropFirst(4))
                 let target = DestinationTarget(rawValue: chosen) ?? .autoDetect
                 if queue.isEmpty {
-                    await poller.sendMessage(chatId: chatId, text: "Queue already processed (check Obsidian).")
+                    await poller.sendMessage(chatId: chatId, text: "Queue already processed (check textbook folder).")
                     return
                 }
                 for idx in queue.indices {
@@ -347,7 +347,7 @@ final class PipelineViewModel: ObservableObject {
         if let activePoller, activeChatId != 0 {
             await activePoller.sendMessage(
                 chatId: Int64(activeChatId),
-                text: "Done! Saved \(savedCount)/\(items.count) Reel(s) to \(destinationLabel) in Obsidian."
+                text: "Done! Saved \(savedCount)/\(items.count) Reel(s) to \(destinationLabel)."
             )
         }
     }
@@ -464,7 +464,7 @@ final class PipelineViewModel: ObservableObject {
 }
 
 struct SaveReelIntent: AppIntent {
-    static var title: LocalizedStringResource = "Save Reel to Obsidian"
+    static var title: LocalizedStringResource = "Save Reel to Textbook Folder"
     static var openAppWhenRun: Bool = false
 
     @Parameter(title: "Reel URL")
@@ -484,12 +484,12 @@ struct SaveReelIntent: AppIntent {
         if let url = components.url {
             await ReelTextbookApp.sharedViewModel.handleIncomingURL(url)
         }
-        return .result(dialog: "Saved Reel to \(chosen) in Obsidian.")
+        return .result(dialog: "Saved Reel to \(chosen).")
     }
 }
 
 struct SyncTelegramReelsIntent: AppIntent {
-    static var title: LocalizedStringResource = "Sync Telegram Reels to Obsidian"
+    static var title: LocalizedStringResource = "Sync Telegram Reels"
     static var openAppWhenRun: Bool = false
 
     @MainActor
@@ -510,14 +510,14 @@ struct ReelTextbookApp: App {
         WindowGroup {
             NavigationStack {
                 Form {
-                    Section("1. Obsidian Vault Folder") {
+                    Section("1. Textbook Folder (or Obsidian Vault)") {
                         HStack {
                             Text("Linked Folder")
                             Spacer()
                             Text(vm.linkedVaultName)
                                 .foregroundStyle(.secondary)
                         }
-                        Button("Link Obsidian Vault Folder") {
+                        Button("Choose Textbook / Vault Folder") {
                             vm.showFolderPicker = true
                         }
                     }
@@ -612,7 +612,9 @@ struct ReelTextbookApp: App {
                     Task { await vm.handleIncomingURL(url) }
                 }
                 .onChange(of: scenePhase) { newPhase in
-                    if newPhase == .background {
+                    if newPhase == .active {
+                        Task { await vm.refreshModelStatus() }
+                    } else if newPhase == .background {
                         vm.scheduleBackgroundProcessing()
                     }
                 }

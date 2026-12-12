@@ -137,21 +137,22 @@ final class SmolVLM2Engine: @unchecked Sendable {
         progressHandler: @escaping @Sendable (String) -> Void
     ) async throws {
         let target = option ?? selectedModel
+        let fm = FileManager.default
         let destModelURL = modelFileURL(for: target)
         let destProjURL = mmprojFileURL(for: target)
 
-        if !FileManager.default.fileExists(atPath: destModelURL.path) {
-            progressHandler("Downloading \(target.displayName)...")
-            let (tmpModel, _) = try await URLSession.shared.download(from: target.modelURL)
-            try? FileManager.default.removeItem(at: destModelURL)
-            try FileManager.default.moveItem(at: tmpModel, to: destModelURL)
+        let existingModelSize = (try? fm.attributesOfItem(atPath: destModelURL.path)[.size] as? Int64) ?? 0
+        if existingModelSize <= target.minModelBytes {
+            try? fm.removeItem(at: destModelURL)
+            progressHandler("Downloading \(target.displayName) in background (safe to lock phone)...")
+            _ = try await BackgroundDownloadManager.shared.downloadFile(from: target.modelURL, to: destModelURL)
         }
 
-        if !FileManager.default.fileExists(atPath: destProjURL.path) {
-            progressHandler("Downloading Vision Projector (\(target.projSizeLabel))...")
-            let (tmpProj, _) = try await URLSession.shared.download(from: target.mmprojURL)
-            try? FileManager.default.removeItem(at: destProjURL)
-            try FileManager.default.moveItem(at: tmpProj, to: destProjURL)
+        let existingProjSize = (try? fm.attributesOfItem(atPath: destProjURL.path)[.size] as? Int64) ?? 0
+        if existingProjSize <= target.minMmprojBytes {
+            try? fm.removeItem(at: destProjURL)
+            progressHandler("Downloading Vision Projector (\(target.projSizeLabel)) in background...")
+            _ = try await BackgroundDownloadManager.shared.downloadFile(from: target.mmprojURL, to: destProjURL)
         }
 
         progressHandler("\(target.displayName) ready on-device.")
@@ -242,17 +243,17 @@ final class SmolVLM2Engine: @unchecked Sendable {
         \(taxonomyContext.isEmpty ? "None yet" : taxonomyContext)
 
         Instructions:
-        1. Classify the PRIMARY subject strictly (do NOT guess AI/Tech unless genuinely about software, AI, or hardware). Reuse an exact Chapter & Subchapter above if it fits, or create an accurate new one.
-        2. Preserve EVERY concrete micro-detail shown in the frames, OCR timeline, and transcript: exact numbers, counts, measurements/dimensions, settings/parameters, ingredients/macros, chronological step-by-step sequence, part/tool names, UI labels, code/CLI commands, formulas, prices, or techniques.
-        3. List any unlinked external resources mentioned or shown (GitHub repos, open-source libraries, SaaS tools, apps, AI models, websites, books, research papers, or specific products).
+1. Classify the PRIMARY subject strictly (do NOT guess AI/Tech unless genuinely about software, AI, or hardware). Reuse an exact Chapter & Subchapter above if it fits, or create an accurate new one.
+2. Preserve EVERY concrete micro-detail shown in the frames, OCR timeline, and transcript: exact numbers, counts, measurements/dimensions, settings/parameters, ingredients/macros, chronological step-by-step sequence, part/tool names, UI labels, code/CLI commands, formulas, prices, or techniques.
+3. List any unlinked external resources mentioned or shown (GitHub repos, open-source libraries, SaaS tools, apps, AI models, websites, books, research papers, or specific products).
 
         Reply in this exact format:
         CATEGORY: <Chapter Name>
         SUBCATEGORY: <Subchapter Name>
         VISUALS:
-        - **Core Concept:** <1-2 sentence technical overview>
-        - **Step-by-Step Breakdown:** <chronological steps using timestamps/sequences>
-        - **Exact Specs, Numbers & Parameters:** <every measurement, count, setting, ingredient, command, or part/tool name>
+- **Core Concept:** <1-2 sentence technical overview>
+- **Step-by-Step Breakdown:** <chronological steps using timestamps/sequences>
+- **Exact Specs, Numbers & Parameters:** <every measurement, count, setting, ingredient, command, or part/tool name>
         RESOURCES: <comma-separated list of Name (type: github/tool/app/model/book/product/website), or None><end_of_utterance>
         Assistant:
         """

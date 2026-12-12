@@ -243,17 +243,17 @@ final class SmolVLM2Engine: @unchecked Sendable {
         \(taxonomyContext.isEmpty ? "None yet" : taxonomyContext)
 
         Instructions:
-1. Classify the PRIMARY subject strictly (do NOT guess AI/Tech unless genuinely about software, AI, or hardware). Reuse an exact Chapter & Subchapter above if it fits, or create an accurate new one.
-2. Preserve EVERY concrete micro-detail shown in the frames, OCR timeline, and transcript: exact numbers, counts, measurements/dimensions, settings/parameters, ingredients/macros, chronological step-by-step sequence, part/tool names, UI labels, code/CLI commands, formulas, prices, or techniques.
-3. List any unlinked external resources mentioned or shown (GitHub repos, open-source libraries, SaaS tools, apps, AI models, websites, books, research papers, or specific products).
+        1. Classify the PRIMARY subject strictly (do NOT guess AI/Tech unless genuinely about software, AI, or hardware). Reuse an exact Chapter & Subchapter above if it fits, or create an accurate new one.
+        2. Preserve EVERY concrete micro-detail shown in the frames, OCR timeline, and transcript: exact numbers, counts, measurements/dimensions, settings/parameters, ingredients/macros, chronological step-by-step sequence, part/tool names, UI labels, code/CLI commands, formulas, prices, or techniques.
+        3. List any unlinked external resources mentioned or shown (GitHub repos, open-source libraries, SaaS tools, apps, AI models, websites, books, research papers, or specific products).
 
         Reply in this exact format:
         CATEGORY: <Chapter Name>
         SUBCATEGORY: <Subchapter Name>
         VISUALS:
-- **Core Concept:** <1-2 sentence technical overview>
-- **Step-by-Step Breakdown:** <chronological steps using timestamps/sequences>
-- **Exact Specs, Numbers & Parameters:** <every measurement, count, setting, ingredient, command, or part/tool name>
+        - **Core Concept:** <1-2 sentence technical overview>
+        - **Step-by-Step Breakdown:** <chronological steps using timestamps/sequences>
+        - **Exact Specs, Numbers & Parameters:** <every measurement, count, setting, ingredient, command, or part/tool name>
         RESOURCES: <comma-separated list of Name (type: github/tool/app/model/book/product/website), or None><end_of_utterance>
         Assistant:
         """
